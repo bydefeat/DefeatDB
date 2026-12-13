@@ -1,0 +1,37 @@
+{
+  "name": "@bydefeat/defeatdb",
+  "version": "0.0.0",
+  "description": "Official database extension for DefeatScript: native SQLite, typed values, atomic ops, leaderboards.",
+  "type": "module",
+  "license": "SEE LICENSE IN LICENSE",
+  "repository": "github:bydefeat/DefeatDB",
+  "sideEffects": false,
+  "files": [
+    "dist"
+  ],
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    }
+  },
+  "engines": {
+    "node": ">=22.13"
+  },
+  "scripts": {
+    "test": "bun test",
+    "typecheck": "tsc",
+    "lint": "biome check .",
+    "build": "rm -rf dist && bun build src/index.ts --outdir dist --target node --format esm --external bun:sqlite --external @bydefeat/defeatscript && tsc -p tsconfig.build.json",
+    "bench": "bun bench/bench.ts",
+    "smoke": "node test/smoke.mjs"
+  },
+  "dependencies": {
+    "@bydefeat/defeatscript": "file:../DefeatScript"
+  },
+  "devDependencies": {
+    "@biomejs/biome": "^2.6.11",
+    "@types/bun": "^1.4.5",
+    "typescript": "^7.0.2"
+  }
+}

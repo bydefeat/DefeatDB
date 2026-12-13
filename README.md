@@ -1,0 +1,148 @@
+# @bydefeat/defeatdb
+
+The official database extension for [DefeatScript](https://github.com/bydefeat/DefeatScript).
+
+- Native SQLite: `bun:sqlite` on Bun, `node:sqlite` on Node 22.13+ and Deno 2. No ORM, no extra dependencies.
+- Typed values: numbers stay numbers, `"007"` stays a string, objects and arrays are stored as JSON, bigints survive.
+- Declared variables with types and defaults, validated when `defeatDB()` is called.
+- Atomic `$incrementVar` (one SQL statement, safe across processes), TTL/expiry, transactions, bulk writes.
+- Leaderboards, pages and ranks answered by a covering SQL index.
+- Persistent cooldowns, JSON backup/restore, `variableCreate`/`variableUpdate`/`variableDelete` events.
+
+## Install
+
+```sh
+bun add @bydefeat/defeatdb
+```
+
+## Usage
+
+```ts
+import { DefeatClient } from "@bydefeat/defeatscript"
+import { defeatDB } from "@bydefeat/defeatdb"
+
+const db = defeatDB({
+  path: "data/bot.sqlite",
+  variables: {
+    coins: 0,
+    premium: false,
+    profile: { type: "json", default: { bio: "" } },
+    joined: { type: "number", default: () => Date.now() },
+  },
+})
+
+const client = new DefeatClient({
+  token: process.env.TOKEN!,
+  prefixes: ["!"],
+  extensions: [db],
+  commands: [
+    { name: "daily", code: "$userCooldown[daily;1d;Come back in $get[cooldown]ms]You now have $incrementVar[user;coins;100] coins" },
+    { name: "top", code: "$userLeaderboard[coins;desc;10;$default[$message[0];1]]" },
+    { type: "variableUpdate", code: "$log[$newData[name]: $oldData[value] -> $newData[value]]" },
+  ],
+})
+await client.login()
+```
+
+`db.db` is the JavaScript API (`get`, `set`, `increment`, `expire`, `leaderboard`, `rank`, `find`, `bulkSet`, `transaction`, `export`, `import`, ...).
+
+### Options
+
+| Option | Meaning |
+| --- | --- |
+| `path` | SQLite file, default `defeatdb.sqlite`. `:memory:` works. |
+| `database` | Any synchronous driver with `exec(sql)`, `prepare(sql) → { get, all, run }` and `close()` (the `bun:sqlite` / `node:sqlite` shape). |
+| `variables` | `name: default` (type inferred: number, bool, otherwise any) or `name: { type, default }`. Types: `number`, `string`, `bool`, `json`, `any`. `default` may be a function. Values written to a declared variable are coerced (`"5"` → `5`) or rejected. |
+
+DefeatDB provides the client's `store` (unless you pass `store` yourself), so anything in core that uses the store, such as `$cooldown` or scheduled tasks, is persisted too. Its variable and cooldown functions replace the core ones with the same names and use the same storage keys.
+
+The events `variableCreate`, `variableUpdate` and `variableDelete` are normal command types: put them in `commands` or your commands folder. JavaScript can fire them too with `client.emit(type, { event, old })`.
+
+### Variable types
+
+`user`, `member` (per guild), `channel` (per guild), `role` (per guild), `guild`, `message`, `global`, `custom` (`$setVar`). Omitted IDs come from the current message or event.
+
+## Functions
+
+Arguments in `?` are optional. `sort` is `asc` or `desc` (default `desc`).
+
+### Variables
+
+| Function | |
+| --- | --- |
+| `$setUserVar[name;value;user?]` `$getUserVar[name;user?;default?]` `$deleteUserVar[name;user?]` | |
+| `$setGuildVar[name;value;guild?]` `$getGuildVar[name;guild?;default?]` `$deleteGuildVar[name;guild?]` | |
+| `$setGlobalVar[name;value]` `$getGlobalVar[name;default?]` `$deleteGlobalVar[name]` | |
+| `$setServerVar[name;value;guild?]` `$getServerVar[name;guild?;default?]` `$deleteServerVar[name;guild?]` | same rows as the guild functions |
+| `$setMemberVar[name;value;member?;guild?]` `$getMemberVar[name;member?;guild?;default?]` `$deleteMemberVar[name;member?;guild?]` | |
+| `$setChannelVar[name;value;channel?]` `$getChannelVar[name;channel?;default?]` `$deleteChannelVar[name;channel?]` | |
+| `$setRoleVar[name;value;role]` `$getRoleVar[name;role;default?]` `$deleteRoleVar[name;role]` | |
+| `$setMessageVar[name;value;message?]` `$getMessageVar[name;message?;default?]` `$deleteMessageVar[name;message?]` | |
+| `$setVar[name;id;value]` `$getVar[name;id;default?]` `$deleteVar[name;id]` | free-form IDs |
+| `$hasVar[type;name;id?;guild?]` | true if a live value exists |
+| `$incrementVar[type;name;amount?;id?;guild?]` | atomic add (default 1, negative to subtract), returns the new value |
+| `$expireVar[type;name;duration;id?;guild?]` | set a TTL (`30s`, `1h30m`, ms; `0` removes it) |
+| `$getVarExpiry[type;name;id?;guild?]` | ms left, `0` if none |
+| `$bulkSetVar[type;name;json;guild?]` | `{"id": value, ...}` in one transaction, returns the count |
+
+### Leaderboards
+
+| Function | |
+| --- | --- |
+| `$userLeaderboard[name;sort?;max?;page?;separator?;envValue?;envPosition?;code?]` | rows `1. name ~ value`; with `code`, each row sets `$env[row;id]`, `$env[row;value]`, `$env[row;label]` and `$get[position]` (rename with envValue/envPosition) |
+| `$memberLeaderboard[name;guild?;sort?;...]` `$channelLeaderboard[name;guild?;sort?;...]` | same, per guild |
+| `$guildLeaderboard[name;sort?;...]` | alias `$serverLeaderboard` |
+| `$getUserLeaderboardID[name;sort?;position]` | ID at a position; Member adds `guild?`; Channel, Guild/Server too |
+| `$getUserLeaderboardValue[name;sort?;user?]` | position of an ID, `0` if absent; aliases `...Position`; Member `[name;sort?;member?;guild?]`, Channel, Guild/Server |
+| `$getUserLeaderboardLength[name;perPage?;decimals?]` | number of pages; Member/Channel `[name;guild?;perPage?;decimals?]`, Guild/Server |
+
+Only numeric values are ranked. Ties are ordered by ID.
+
+### Cooldowns
+
+| Function | |
+| --- | --- |
+| `$globalCooldown[name;duration;code?]` | while active, `code` (with `$get[cooldown]` ms left) is sent instead of running the rest; without `code` the command just stops |
+| `$userCooldown[name;duration;code?;user?]` `$channelCooldown[name;duration;code?;channel?]` `$guildCooldown[name;duration;code?;guild?]` | |
+| `$memberCooldown[name;duration;code?;member?;guild?]` | |
+| `$get<Type>CooldownTime[name;id?]` `$delete<Type>Cooldown[name;id?]` | for Global, User, Channel, Guild; Member takes `[name;member?;guild?]` |
+| `$cooldown[id;duration;code?]` `$getCooldownTime[id]` `$deleteCooldown[id]` | core functions, persisted; `$userCooldown[daily;...]` uses the key `daily_user_<id>` |
+
+### Events
+
+| Function | |
+| --- | --- |
+| `$data[field?]` | the created/deleted record: `type`, `name`, `id`, `guildId`, `value` |
+| `$newData[field?]` `$oldData[field?]` | in `variableUpdate` |
+
+### Advanced
+
+| Function | |
+| --- | --- |
+| `$searchDB[name?;id?;type?;value?;guild?]` | JSON array; `name`/`value` accept SQL `LIKE` patterns. Aliases `$searchRecords`, `$searchDataBase` |
+| `$deleteRecords[name?;id?;type?;value?;guild?]` | bulk delete, returns the count. Aliases `$deleteVars`, `$deleteVariables` |
+| `$getDB` | every record. Aliases `$getDataBase`, `$getRecords` |
+| `$wipeDB` | delete everything. Aliases `$deleteDB`, `$clearDB` |
+| `$dbPing[full?]` | ms for a query. Alias `$dbLatency` |
+| `$dbTransaction[code]` | all writes in `code` commit together or roll back on error; events fire after commit. Code must be synchronous |
+| `$dbExport` `$dbImport[json;clear?]` | JSON backup and restore (import emits no events) |
+
+## Benchmarks
+
+`bun run bench` (10 000 users, Windows, Bun 1.4.5, on disk with WAL):
+
+| Operation | ops/sec |
+| --- | --- |
+| set | ~30 000 |
+| set inside a transaction | ~270 000 |
+| get | ~295 000 |
+| increment | ~38 000 |
+| leaderboard top 10 | ~28 000 |
+| leaderboard page 50 | ~19 500 |
+| rank lookup | ~2 600 |
+
+A rank lookup counts the index entries ahead of the ID, so it costs O(rank) index steps with no table scan and no sort.
+
+## PostgreSQL / MySQL
+
+Not built in: DefeatScript runs synchronously until a Promise appears and SQLite keeps every operation synchronous. Any synchronous driver matching the `database` option shape can be plugged in.
