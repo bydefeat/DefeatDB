@@ -116,6 +116,11 @@ const NUMERIC = "typeof(value) IN ('integer','real')"
 const LIVE = "(expires = 0 OR expires > ?)"
 const KEY = "type = ? AND name = ? AND guild = ? AND id = ?"
 const VAR_KEY = /^var:(user|guild|global):([^:]*):([\s\S]*)$/
+const UPSERT_VAR =
+  "INSERT INTO vars (type, name, guild, id, value, kind, expires) VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT DO UPDATE SET value = excluded.value, kind = excluded.kind, expires = excluded.expires"
+const UPSERT_KV =
+  "INSERT INTO kv (key, value, kind, expires) VALUES (?, ?, ?, ?) ON CONFLICT DO UPDATE SET value = excluded.value, kind = excluded.kind, expires = excluded.expires"
+const whole = (n: number) => Math.max(0, Math.trunc(n) || 0)
 
 type Row = { type: VarType; name: string; guild: string; id: string; value: unknown; kind: number; expires: number }
 
@@ -163,7 +168,11 @@ export class DefeatDB {
       ) WITHOUT ROWID;
     `)
     this.sweep()
-    this.sweeper = setInterval(() => this.sweep(), 60_000)
+    this.sweeper = setInterval(() => {
+      try {
+        this.sweep()
+      } catch {}
+    }, 60_000)
     ;(this.sweeper as { unref?: () => void }).unref?.()
   }
 
@@ -188,16 +197,23 @@ export class DefeatDB {
   }
 
   transaction<T>(fn: () => T): T {
-    const name = `t${this.depth++}`
+    const outer = this.depth === 0
+    const name = `t${this.depth}`
     const mark = this.pending.length
-    this.driver.exec(`SAVEPOINT ${name}`)
+    this.driver.exec(outer ? "BEGIN IMMEDIATE" : `SAVEPOINT ${name}`)
+    this.depth++
     try {
       const result = fn()
-      if (result instanceof Promise) throw new DefeatError("Transaction code must be synchronous")
-      this.driver.exec(`RELEASE ${name}`)
+      if (result instanceof Promise) {
+        result.catch(() => {})
+        throw new DefeatError("Transaction code must be synchronous")
+      }
+      this.driver.exec(outer ? "COMMIT" : `RELEASE ${name}`)
       return result
     } catch (e) {
-      this.driver.exec(`ROLLBACK TO ${name}; RELEASE ${name}`)
+      try {
+        this.driver.exec(outer ? "ROLLBACK" : `ROLLBACK TO ${name}; RELEASE ${name}`)
+      } catch {}
       this.pending.length = mark
       throw e
     } finally {
@@ -209,14 +225,11 @@ export class DefeatDB {
     }
   }
 
-  private spec(name: string): VarSpec | undefined {
-    return this.variables.get(name)
-  }
-
   private fallback(name: string): Value | null {
-    const d = this.spec(name)?.default
+    const spec = this.variables.get(name)
+    const d = spec?.default
     if (d === undefined) return null
-    return typeof d === "function" ? coerce(this.spec(name)?.type ?? "any", name, d()) : d
+    return typeof d === "function" ? coerce(spec?.type ?? "any", name, d()) : d
   }
 
   private row(type: VarType, name: string, id: string, guild: string): Row | undefined {
@@ -238,13 +251,11 @@ export class DefeatDB {
   }
 
   set(type: VarType, name: string, id: string, value: Value, guild = "", ttl = 0): void {
-    const spec = this.spec(name)
+    const spec = this.variables.get(name)
     const v = spec ? coerce(spec.type, name, value) : value
     const old = this.listeners.size ? this.row(type, name, id, guild) : undefined
     const [stored, kind] = encode(v)
-    this.sql(
-      "INSERT INTO vars (type, name, guild, id, value, kind, expires) VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT DO UPDATE SET value = excluded.value, kind = excluded.kind, expires = excluded.expires",
-    ).run(type, name, guild, id, stored, kind, ttl > 0 ? Date.now() + ttl : 0)
+    this.sql(UPSERT_VAR).run(type, name, guild, id, stored, kind, ttl > 0 ? Date.now() + ttl : 0)
     if (!this.listeners.size) return
     const data = this.change(type, name, id, guild, v)
     if (old) this.emit("variableUpdate", data, this.change(type, name, id, guild, decode(old.value, old.kind)))
@@ -259,7 +270,8 @@ export class DefeatDB {
   }
 
   increment(type: VarType, name: string, id = "", amount = 1, guild = ""): number {
-    const spec = this.spec(name)
+    if (!Number.isFinite(amount)) throw new DefeatError(`Cannot increment by ${amount}`)
+    const spec = this.variables.get(name)
     if (spec && spec.type !== "number" && spec.type !== "any")
       throw new DefeatError(`Variable "${name}" is ${spec.type}, it cannot be incremented`)
     const base = this.fallback(name)
@@ -270,6 +282,7 @@ export class DefeatDB {
       `INSERT INTO vars (type, name, guild, id, value, kind, expires) VALUES (?, ?, ?, ?, ?, 0, 0)
        ON CONFLICT DO UPDATE SET
          value = CASE WHEN ${expired} THEN excluded.value ELSE value + ? END,
+         kind = 0,
          expires = CASE WHEN ${expired} THEN 0 ELSE expires END
        WHERE ${NUMERIC} OR ${expired}
        RETURNING value`,
@@ -317,9 +330,11 @@ export class DefeatDB {
     }: Partial<{ guild: string; order: string; limit: number; offset: number }> = {},
   ): { id: string; value: number; position: number }[] {
     const dir = order === "asc" ? "ASC" : "DESC"
+    limit = whole(limit)
+    offset = whole(offset)
     const rows = this.sql(
       `SELECT id, value FROM vars WHERE type = ? AND name = ? AND guild = ? AND ${NUMERIC} AND ${LIVE} ORDER BY value ${dir}, id ${dir} LIMIT ? OFFSET ?`,
-    ).all(type, name, guild, Date.now(), Math.max(0, limit), Math.max(0, offset)) as { id: string; value: number }[]
+    ).all(type, name, guild, Date.now(), limit, offset) as { id: string; value: number }[]
     return rows.map((r, i) => ({ ...r, position: offset + i + 1 }))
   }
 
@@ -350,10 +365,10 @@ export class DefeatDB {
       params.push(v)
     }
     if (f.type) add("type = ?", f.type)
-    if (f.name) add("name LIKE ?", f.name)
+    if (f.name) add(f.name.includes("%") ? "name LIKE ?" : "name = ?", f.name)
     if (f.id) add("id = ?", f.id)
     if (f.guildId) add("guild = ?", f.guildId)
-    if (f.value) add("value LIKE ?", f.value)
+    if (f.value) add(f.value.includes("%") ? "value LIKE ?" : "CAST(value AS TEXT) = ?", f.value)
     return [parts.join(" AND "), params]
   }
 
@@ -403,9 +418,7 @@ export class DefeatDB {
 
   kvSet(key: string, value: Value, ttl = 0): void {
     const [stored, kind] = encode(value)
-    this.sql(
-      "INSERT INTO kv (key, value, kind, expires) VALUES (?, ?, ?, ?) ON CONFLICT DO UPDATE SET value = excluded.value, kind = excluded.kind, expires = excluded.expires",
-    ).run(key, stored, kind, ttl > 0 ? Date.now() + ttl : 0)
+    this.sql(UPSERT_KV).run(key, stored, kind, ttl > 0 ? Date.now() + ttl : 0)
   }
 
   kvDelete(key: string): boolean {
@@ -414,8 +427,8 @@ export class DefeatDB {
 
   kvList(prefix: string): [string, Value][] {
     return (
-      this.sql(`SELECT key, value, kind FROM kv WHERE substr(key, 1, ?) = ? AND ${LIVE} ORDER BY key`).all(
-        prefix.length,
+      this.sql(`SELECT key, value, kind FROM kv WHERE substr(key, 1, length(?)) = ? AND ${LIVE} ORDER BY key`).all(
+        prefix,
         prefix,
         Date.now(),
       ) as { key: string; value: unknown; kind: number }[]
@@ -465,21 +478,24 @@ export class DefeatDB {
     const str = (v: unknown) => typeof v === "string"
     return this.transaction(() => {
       if (clear) this.wipe()
-      const insert = this.sql(
-        "INSERT INTO vars (type, name, guild, id, value, kind, expires) VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT DO UPDATE SET value = excluded.value, kind = excluded.kind, expires = excluded.expires",
-      )
       for (const r of backup.vars) {
-        if (!VAR_TYPES.includes(r.type) || !str(r.name) || !str(r.id) || !str(r.guildId) || r.value === undefined)
+        if (
+          !isObject(r) ||
+          !VAR_TYPES.includes(r.type) ||
+          !str(r.name) ||
+          !str(r.id) ||
+          !str(r.guildId) ||
+          r.value === undefined
+        )
           throw new DefeatError(`Invalid backup record ${JSON.stringify(r)}`)
         const [stored, kind] = encode(r.value)
-        insert.run(r.type, r.name, r.guildId, r.id, stored, kind, Number(r.expires) || 0)
+        this.sql(UPSERT_VAR).run(r.type, r.name, r.guildId, r.id, stored, kind, Number(r.expires) || 0)
       }
       for (const r of backup.kv) {
-        if (!str(r.key) || r.value === undefined) throw new DefeatError(`Invalid backup entry ${JSON.stringify(r)}`)
+        if (!isObject(r) || !str(r.key) || r.value === undefined)
+          throw new DefeatError(`Invalid backup entry ${JSON.stringify(r)}`)
         const [stored, kind] = encode(r.value)
-        this.sql(
-          "INSERT INTO kv (key, value, kind, expires) VALUES (?, ?, ?, ?) ON CONFLICT DO UPDATE SET value = excluded.value, kind = excluded.kind, expires = excluded.expires",
-        ).run(r.key, stored, kind, Number(r.expires) || 0)
+        this.sql(UPSERT_KV).run(r.key, stored, kind, Number(r.expires) || 0)
       }
       return backup.vars.length + backup.kv.length
     })

@@ -151,7 +151,7 @@ describe("atomic operations", () => {
     )
   })
 
-  test("increments from parallel workers on one file never lose updates", async () => {
+  const parallel = async (n: number, tx: boolean) => {
     const path = tempPath()
     new DefeatDB({ path }).close()
     const workers = Array.from({ length: 4 }, () => new Worker(new URL("./increment-worker.ts", import.meta.url)))
@@ -161,14 +161,34 @@ describe("atomic operations", () => {
           new Promise((resolve, reject) => {
             w.onmessage = resolve
             w.onerror = reject
-            w.postMessage({ path, n: 500 })
+            w.postMessage({ path, n, tx })
           }),
       ),
     )
     for (const w of workers) w.terminate()
     const db = new DefeatDB({ path })
     opened.push(db)
-    expect(db.get("user", "coins", "shared")).toBe(2000)
+    return db
+  }
+
+  test("increments from parallel workers on one file never lose updates", async () => {
+    expect((await parallel(500, false)).get("user", "coins", "shared")).toBe(2000)
+  })
+
+  test("read-then-write transactions from parallel workers serialise instead of failing busy", async () => {
+    expect((await parallel(500, true)).get("user", "tx", "shared")).toBe(2000)
+  })
+
+  test("increment rejects non-finite amounts and resets the kind of an expired value", () => {
+    const db = new DefeatDB({ path: ":memory:" })
+    opened.push(db)
+    expect(() => db.increment("user", "n", "a", Number.NaN)).toThrow("Cannot increment")
+    expect(() => db.increment("user", "n", "a", Number.POSITIVE_INFINITY)).toThrow("Cannot increment")
+    db.set("custom", "b", "x", 5n, "", 1)
+    const start = Date.now()
+    while (Date.now() - start < 5);
+    expect(db.increment("custom", "b", "x")).toBe(1)
+    expect(db.get("custom", "b", "x")).toBe(1)
   })
 
   test("transactions roll back data and queued events", async () => {
@@ -260,6 +280,13 @@ describe("leaderboards", () => {
     const detail = plan.map((p) => p.detail).join(" ")
     expect(detail).toContain("COVERING INDEX vars_rank")
     expect(detail).not.toContain("TEMP B-TREE")
+  })
+
+  test("fractional limits, offsets and positions do not throw", async () => {
+    const { exec, db } = await setup()
+    seed(db)
+    expect(db.leaderboard("user", "coins", { limit: 1.5, offset: 1.5 })).toEqual([{ id: "d", value: 30, position: 2 }])
+    expect(exec("$userLeaderboard[coins;desc;1.5;2]|$getUserLeaderboardID[coins;;1.5]")).toBe("2. d ~ 30|a")
   })
 })
 
@@ -369,6 +396,29 @@ describe("advanced and backup", () => {
     expect(exec(`$dbImport[${json};true]|$getUserVar[coins]`)).toBe("4|5")
     expect(() => other.import({ version: 2 } as never)).toThrow("Invalid DefeatDB backup")
     expect(() => exec('$dbImport[{"version":1,"vars":[{"type":"bad"}],"kv":[]}]')).toThrow("Invalid backup record")
+  })
+
+  test("names without % match exactly, so bulk deletes never hit look-alike names", async () => {
+    const { db, exec } = await setup()
+    for (const name of ["my_var", "myXvar", "MY_VAR"]) db.set("custom", name, "1", 5)
+    expect(exec("$deleteVars[my_var]")).toBe("1")
+    expect(db.find().map((r) => r.name)).toEqual(["MY_VAR", "myXvar"])
+    expect(db.find({ value: "5" }).length).toBe(2)
+    expect(db.find({ name: "my%" }).length).toBe(2)
+  })
+
+  test("kvList prefixes with astral characters and malformed backup entries", () => {
+    const db = new DefeatDB({ path: ":memory:" })
+    opened.push(db)
+    db.kvSet("a\u{1F600}b", 1)
+    db.kvSet("a\u{1F600}", 2)
+    db.kvSet("ab", 3)
+    expect(db.kvList("a\u{1F600}")).toEqual([
+      ["a\u{1F600}", 2],
+      ["a\u{1F600}b", 1],
+    ])
+    expect(() => db.import({ version: 1, vars: [null], kv: [] } as never)).toThrow("Invalid backup record")
+    expect(() => db.import({ version: 1, vars: [], kv: [null] } as never)).toThrow("Invalid backup entry")
   })
 
   test("the extension provides the client store, an explicit store option wins", () => {

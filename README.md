@@ -119,8 +119,8 @@ Only numeric values are ranked. Ties are ordered by ID.
 
 | Function | |
 | --- | --- |
-| `$searchDB[name?;id?;type?;value?;guild?]` | JSON array; `name`/`value` accept SQL `LIKE` patterns. Aliases `$searchRecords`, `$searchDataBase` |
-| `$deleteRecords[name?;id?;type?;value?;guild?]` | bulk delete, returns the count. Aliases `$deleteVars`, `$deleteVariables` |
+| `$searchDB[name?;id?;type?;value?;guild?]` | JSON array; `name`/`value` match exactly, or as SQL `LIKE` patterns when they contain `%`. Aliases `$searchRecords`, `$searchDataBase` |
+| `$deleteRecords[name?;id?;type?;value?;guild?]` | bulk delete with the same matching, returns the count. Aliases `$deleteVars`, `$deleteVariables` |
 | `$getDB` | every record. Aliases `$getDataBase`, `$getRecords` |
 | `$wipeDB` | delete everything. Aliases `$deleteDB`, `$clearDB` |
 | `$dbPing[full?]` | ms for a query. Alias `$dbLatency` |
