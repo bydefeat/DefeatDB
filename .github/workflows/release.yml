@@ -2,7 +2,7 @@ name: Release
 
 # Every push to main whose package.json version has no v<version> tag yet is released: tested,
 # built and tagged with a GitHub release (notes from CHANGELOG.md). A version not on npm yet is published
-# whenever the NPM_TOKEN secret is set, even if it was tagged earlier.
+# (trusted publishing, or the NPM_TOKEN secret), even if it was tagged earlier.
 on:
   push:
     branches: [main]
@@ -10,6 +10,8 @@ on:
 
 permissions:
   contents: write
+  # npm trusted publishing (OIDC), once it is set up for the package on npmjs.com
+  id-token: write
 
 concurrency:
   group: release
@@ -20,7 +22,6 @@ jobs:
     runs-on: ubuntu-latest
     env:
       GH_TOKEN: ${{ github.token }}
-      NPM_TOKEN: ${{ secrets.NPM_TOKEN }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -46,11 +47,9 @@ jobs:
           new=true
           gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/v$version" >/dev/null 2>&1 && new=false
           echo "new=$new" >> "$GITHUB_OUTPUT"
-          # npm is published on its own: a release made before NPM_TOKEN was set is published by the next run
-          publish=false
-          if [ -n "$NPM_TOKEN" ] && ! npm view "$(node -p 'require("./package.json").name')@$version" version >/dev/null 2>&1; then
-            publish=true
-          fi
+          # npm is published on its own: a version tagged before publishing could work is published by a later run
+          publish=true
+          npm view "$(node -p 'require("./package.json").name')@$version" version >/dev/null 2>&1 && publish=false
           echo "publish=$publish" >> "$GITHUB_OUTPUT"
           if [ "$new" = true ] || [ "$publish" = true ]; then echo "work=true" >> "$GITHUB_OUTPUT"; else echo "work=false" >> "$GITHUB_OUTPUT"; fi
       - run: bun install --frozen-lockfile && bun run build
@@ -84,9 +83,10 @@ jobs:
       - name: Publish to npm
         if: steps.version.outputs.publish == 'true'
         working-directory: DefeatDB
-        run: npm publish --access public
+        # trusted publishing (no token) once it is set up on npmjs.com, else the NPM_TOKEN secret
+        run: |
+          npm install -g npm@latest
+          if npm publish --access public; then exit 0; fi
+          echo "::warning::Not published to npm: set up trusted publishing for this package on npmjs.com (GitHub Actions, this repository, workflow release.yml), or add an NPM_TOKEN secret for the first publish. The next push to main, or Actions, Release, Run workflow, tries again."
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
-      - name: No NPM_TOKEN secret
-        if: env.NPM_TOKEN == ''
-        run: echo "::warning::NPM_TOKEN is not set, so nothing was published to npm. Once it is added as a repository secret, the next run (a push to main, or Actions, Release, Run workflow) publishes this version."
