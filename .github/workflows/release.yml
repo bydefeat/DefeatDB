@@ -1,0 +1,56 @@
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    env:
+      NPM_TOKEN: ${{ secrets.NPM_TOKEN }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: DefeatDB
+      - name: Checkout DefeatScript (SHA-256 repository)
+        run: |
+          git init -q --object-format=sha256 DefeatScript
+          cd DefeatScript
+          git remote add origin https://github.com/bydefeat/DefeatScript
+          git fetch -q --depth=1 origin main
+          git checkout -q --detach FETCH_HEAD
+      - uses: oven-sh/setup-bun@v2
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          registry-url: https://registry.npmjs.org
+      - name: The tag is the package's version
+        run: test "v$(node -p 'require("./package.json").version')" = "$GITHUB_REF_NAME"
+        working-directory: DefeatDB
+      - run: bun install --frozen-lockfile && bun run build
+        working-directory: DefeatScript
+      - run: bun install --frozen-lockfile
+        working-directory: DefeatDB
+      - run: bun run lint
+        working-directory: DefeatDB
+      - run: bun run typecheck
+        working-directory: DefeatDB
+      - run: bun test
+        working-directory: DefeatDB
+      - run: bun run build
+        working-directory: DefeatDB
+      - run: node test/smoke.mjs
+        working-directory: DefeatDB
+      - name: Publish to npm
+        if: env.NPM_TOKEN != ''
+        run: npm publish --access public
+        working-directory: DefeatDB
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+      - name: No NPM_TOKEN secret
+        if: env.NPM_TOKEN == ''
+        run: echo "::warning::NPM_TOKEN is not set, so nothing was published. Add it as a repository secret and re-run this job."

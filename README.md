@@ -13,7 +13,7 @@ The official database extension for [DefeatScript](https://github.com/bydefeat/D
 ## Install
 
 ```sh
-bun add @bydefeat/defeat.db
+bun add @bydefeat/defeatscript @bydefeat/defeat.db
 ```
 
 ## Usage

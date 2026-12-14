@@ -1,6 +1,6 @@
 {
   "name": "@bydefeat/defeat.db",
-  "version": "0.0.0",
+  "version": "1.0.0",
   "description": "Official database extension for DefeatScript: SQLite, PostgreSQL, MySQL and MongoDB, typed values, atomic ops, leaderboards.",
   "type": "module",
   "license": "SEE LICENSE IN LICENSE",
@@ -26,10 +26,8 @@
     "bench": "bun bench/bench.ts",
     "smoke": "node test/smoke.mjs"
   },
-  "dependencies": {
-    "@bydefeat/defeatscript": "file:../DefeatScript"
-  },
   "peerDependencies": {
+    "@bydefeat/defeatscript": "^1.0.0",
     "mongodb": ">=6",
     "mysql2": ">=3",
     "postgres": ">=3"
@@ -47,6 +45,7 @@
   },
   "devDependencies": {
     "@biomejs/biome": "^2.6.11",
+    "@bydefeat/defeatscript": "file:../DefeatScript",
     "@types/bun": "^1.4.5",
     "mongodb": "^7.10.0",
     "mysql2": "^3.26.6",
