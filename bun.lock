@@ -49,7 +49,7 @@
 
     "@biomejs/cli-win32-x64": ["@biomejs/cli-win32-x64@2.6.11", "", { "os": "win32", "cpu": "x64" }, "sha512-437Nx3EftvyX0c6HwOPmtehmgjLR5sROsNEilp7sb+6rUmYPTjItsC6AG+Cuhp/xbgi0deMQ9+lyo1CKvxwHJQ=="],
 
-    "@bydefeat/defeatscript": ["@bydefeat/defeatscript@file:../DefeatScript", { "dependencies": { "discord-api-types": "^0.38.63" }, "devDependencies": { "@biomejs/biome": "^2.6.11", "@types/bun": "^1.4.5", "typescript": "^7.0.2" }, "bin": { "defeat": "./dist/cli.js" } }],
+    "@bydefeat/defeatscript": ["@bydefeat/defeatscript@file:../DefeatScript", { "dependencies": { "discord-api-types": "^0.38.63" }, "devDependencies": { "@biomejs/biome": "^2.6.11", "@types/bun": "^1.4.5", "typescript": "^7.0.2" }, "bin": { "defeat": "dist/cli.js" } }],
 
     "@mongodb-js/saslprep": ["@mongodb-js/saslprep@1.6.5", "", { "dependencies": { "sparse-bitfield": "^3.0.3" } }, "sha512-MTNAZgvIvwTvtlrO2kvvdbI2NsGwBsEvBgTOSu8QelLlqbILl5xu7HyketKDgbvfsKFVkCTbAbZrWZKEuJlJsw=="],
 

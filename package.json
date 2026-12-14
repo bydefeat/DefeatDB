@@ -4,7 +4,10 @@
   "description": "Official database extension for DefeatScript: SQLite, PostgreSQL, MySQL and MongoDB, typed values, atomic ops, leaderboards.",
   "type": "module",
   "license": "SEE LICENSE IN LICENSE",
-  "repository": "github:bydefeat/DefeatDB",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/bydefeat/DefeatDB.git"
+  },
   "sideEffects": false,
   "files": [
     "dist"
