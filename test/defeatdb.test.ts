@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test"
+import { AsyncLocalStorage, AsyncResource } from "node:async_hooks"
 import { mkdtempSync, rmSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
@@ -12,7 +13,7 @@ import {
   run,
   type Value,
 } from "@bydefeat/defeatscript"
-import { DefeatDB, type DefeatDBOptions, defeatDB, MongoBackend, type SqliteBackend } from "@/index"
+import { DefeatDB, type DefeatDBOptions, defeatDB, MongoBackend, SqlBackend, type SqliteBackend } from "@/index"
 
 const MSG = { id: "m1", channel_id: "c1", guild_id: "g1", author: { id: "u1", username: "alice" } }
 const opened: DefeatDB[] = []
@@ -652,5 +653,105 @@ describe("$dbTransaction on SQLite", () => {
     ).toThrow("no")
     expect(events).toEqual(["variableCreate:a", "variableUpdate:a"])
     expect(await db.get("global", "b")).toBe(null)
+  })
+})
+
+describe("transactions: what outlives them", () => {
+  test("SQL: code a transaction started uses the pool once it is over, never the released connection", async () => {
+    const log: string[] = []
+    const handle = (name: string) => ({
+      query: async (sql: string) => {
+        log.push(`${name}: ${sql.split(" ").slice(0, 2).join(" ")}`)
+        return { rows: [], count: 0 }
+      },
+    })
+    const conn = { ...handle("conn"), release: () => log.push("released") }
+    const pool = { ...handle("pool"), reserve: async () => conn, close: async () => {} }
+    // a backend on a fake pool: no database server needed
+    const backend = Object.assign(Object.create(SqlBackend.prototype), {
+      tx: new AsyncLocalStorage(),
+      ready: Promise.resolve(pool),
+      mysql: true,
+      savepoints: 0,
+      upsertKv: "INSERT kv",
+    }) as SqlBackend
+    let late: Promise<unknown> | undefined
+    await backend.transaction(async () => {
+      await backend.kvDelete("a")
+      late = new Promise((r) => setTimeout(r, 10)).then(() => backend.kvDelete("b"))
+    })
+    await late
+    expect(log).toEqual([
+      "conn: START TRANSACTION",
+      "conn: DELETE FROM",
+      "conn: COMMIT",
+      "released",
+      "pool: DELETE FROM",
+    ])
+  })
+
+  test("a nested transaction that failed refuses writes from code it started; the outer one commits", async () => {
+    const db = new DefeatDB({ path: ":memory:" })
+    opened.push(db)
+    const events: string[] = []
+    db.listeners.add((e, d) => events.push(`${e}:${d.name}`))
+    let fromInner: (() => unknown) | undefined
+    db.transaction(() => {
+      db.set("global", "a", "", 1)
+      try {
+        db.transaction(() => {
+          db.set("global", "b", "", 1)
+          fromInner = AsyncResource.bind(() => db.set("global", "c", "", 1))
+          throw new Error("inner")
+        })
+      } catch {}
+      expect(() => fromInner?.()).toThrow(/rolled back/)
+      db.set("global", "d", "", 1)
+    })
+    expect([await db.get("global", "a"), await db.get("global", "b"), await db.get("global", "c")]).toEqual([
+      1,
+      null,
+      null,
+    ])
+    expect(await db.get("global", "d")).toBe(1)
+    expect(events).toEqual(["variableCreate:a", "variableCreate:d"])
+  })
+})
+
+describe("sandbox: events and schedules", () => {
+  test("change events carry the tenant whose code made the change", async () => {
+    const ext = defeatDB({ path: ":memory:" })
+    opened.push(ext.db)
+    const client = new DefeatClient({ token: "t", extensions: [ext], sandbox: true })
+    const seen: unknown[] = []
+    ext.db.listeners.add((_e, _d, _o, tenant) => seen.push(tenant))
+    const message = { ...MSG, guild_id: "g1" }
+    await client.runScript(compile("$setUserVar[coins;1]", client.registry, client.compileOptions), {
+      client,
+      container: new Container(),
+      message,
+      event: message,
+      args: [],
+    })
+    await ext.db.set("global", "x", "", 1)
+    expect(seen).toEqual([{ guild: "g1" }, undefined])
+    client.destroy()
+  })
+
+  test("a sandboxed script's schedule is stored where the client finds it after a restart", async () => {
+    const ext = defeatDB({ path: ":memory:" })
+    opened.push(ext.db)
+    const client = new DefeatClient({ token: "t", extensions: [ext], sandbox: true })
+    const message = { ...MSG, guild_id: "g1" }
+    await client.runScript(compile("$schedule[later;1h;hi]", client.registry, client.compileOptions), {
+      client,
+      container: new Container(),
+      message,
+      event: message,
+      args: [],
+    })
+    const keys = (await ext.db.store.list("schedule:")).map(([k]) => k)
+    expect(keys).toEqual(["schedule:g1/later"])
+    client.destroy()
   })
 })

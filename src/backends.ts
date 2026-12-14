@@ -346,8 +346,20 @@ const split = (v: unknown): [unknown, unknown] => (typeof v === "number" ? [null
 const fromSql = <T extends { value: unknown; kind: number; expires: number }>(r: Record<string, unknown>): T =>
   ({ ...r, value: r.num ?? r.value, kind: Number(r.kind), expires: Number(r.expires) }) as unknown as T
 
+/**
+ * A transaction's connection or session as code inside it sees it. Code the transaction started can outlive
+ * it ($async, timers): once open is false that code uses the pool again instead of a connection that may
+ * already serve someone else.
+ */
+interface Held<T> {
+  handle: T
+  open: boolean
+}
+
+const current = <T>(h: Held<T> | undefined): T | undefined => (h?.open ? h.handle : undefined)
+
 export class SqlBackend implements Backend {
-  private readonly tx = new AsyncLocalStorage<Conn>()
+  private readonly tx = new AsyncLocalStorage<Held<Conn>>()
   private readonly ready: Promise<Pool>
   private readonly upsertVar: string
   private readonly upsertKv: string
@@ -376,7 +388,7 @@ export class SqlBackend implements Backend {
   private async q(sql: string, params: unknown[] = []) {
     const pool = await this.ready
     let i = 0
-    return (this.tx.getStore() ?? pool).query(this.mysql ? sql : sql.replace(/\?/g, () => `$${++i}`), params)
+    return (current(this.tx.getStore()) ?? pool).query(this.mysql ? sql : sql.replace(/\?/g, () => `$${++i}`), params)
   }
 
   async row(key: Key, now: number): Promise<Row | undefined> {
@@ -496,7 +508,7 @@ export class SqlBackend implements Backend {
 
   async transaction<T>(fn: () => MaybePromise<T>): Promise<T> {
     const pool = await this.ready
-    const open = this.tx.getStore()
+    const open = current(this.tx.getStore())
     if (open) {
       const name = `s${++this.savepoints}`
       await open.query(`SAVEPOINT ${name}`)
@@ -510,15 +522,19 @@ export class SqlBackend implements Backend {
       }
     }
     const conn = await pool.reserve()
+    const held = { handle: conn, open: true }
     try {
       await conn.query("START TRANSACTION")
-      const result = await this.tx.run(conn, fn)
+      const result = await this.tx.run(held, fn)
+      held.open = false
       await conn.query("COMMIT")
       return result
     } catch (e) {
+      held.open = false
       await conn.query("ROLLBACK").catch(() => {})
       throw e
     } finally {
+      held.open = false
       conn.release()
     }
   }
@@ -542,7 +558,7 @@ const HIDE = { _id: 0 }
 
 export class MongoBackend implements Backend {
   transactions = false
-  private readonly tx = new AsyncLocalStorage<ClientSession>()
+  private readonly tx = new AsyncLocalStorage<Held<ClientSession>>()
   private readonly ready: Promise<{ client: MongoClient; vars: Collection<Doc>; kv: Collection<KvDoc> }>
 
   constructor(url: string) {
@@ -562,7 +578,7 @@ export class MongoBackend implements Backend {
   }
 
   private get session() {
-    return { session: this.tx.getStore() }
+    return { session: current(this.tx.getStore()) }
   }
 
   private query(f: Filter, now: number) {
@@ -713,17 +729,22 @@ export class MongoBackend implements Backend {
 
   async transaction<T>(fn: () => MaybePromise<T>): Promise<T> {
     const { client } = await this.ready
-    if (!this.transactions || this.tx.getStore()) return fn()
+    // MongoDB has no savepoints: a nested transaction is part of the outer one
+    if (!this.transactions || current(this.tx.getStore())) return fn()
     const session = client.startSession()
+    const held = { handle: session, open: true }
     try {
       session.startTransaction()
-      const result = await this.tx.run(session, fn)
+      const result = await this.tx.run(held, fn)
+      held.open = false
       await session.commitTransaction()
       return result
     } catch (e) {
+      held.open = false
       await session.abortTransaction().catch(() => {})
       throw e
     } finally {
+      held.open = false
       await session.endSession()
     }
   }
