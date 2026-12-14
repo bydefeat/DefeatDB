@@ -761,12 +761,13 @@ describe("sandbox: events and schedules", () => {
 
 describe("second review", () => {
   /** A SqlBackend on a fake pool that answers every query after a tick, logging the first words of each. */
-  const fakeSql = () => {
+  const fakeSql = (hook?: (name: string, sql: string) => Promise<void> | void) => {
     const log: string[] = []
     const handle = (name: string) => ({
       query: async (sql: string) => {
         log.push(`${name}: ${sql.split(" ").slice(0, 2).join(" ")}`)
         await new Promise((r) => setTimeout(r, 1))
+        await hook?.(name, sql)
         return { rows: [], count: 1 }
       },
     })
@@ -783,8 +784,8 @@ describe("second review", () => {
     return { log, backend }
   }
 
-  const sqlDB = async () => {
-    const { log, backend } = fakeSql()
+  const sqlDB = async (hook?: (name: string, sql: string) => Promise<void> | void) => {
+    const { log, backend } = fakeSql(hook)
     const db = new DefeatDB({ backend })
     opened.push(db)
     await db.sweep()
@@ -819,6 +820,54 @@ describe("second review", () => {
       "conn: SAVEPOINT s1",
       "conn: RELEASE SAVEPOINT",
       "conn: SAVEPOINT s2",
+      "conn: RELEASE SAVEPOINT",
+    ])
+  })
+
+  test("SQL: a write that arrives during COMMIT waits for it, and is refused if COMMIT fails", async () => {
+    let failCommit = true
+    const { db, log } = await sqlDB(async (_name, sql) => {
+      if (sql === "COMMIT") {
+        await new Promise((r) => setTimeout(r, 20))
+        if (failCommit) throw new Error("serialization failure")
+      }
+    })
+    let late: Promise<unknown> | undefined
+    const write = () => {
+      // starts once the transaction's code is done, while its COMMIT runs
+      late = new Promise((r) => setTimeout(r, 5)).then(() => db.set("global", "x", "", 1)).catch((e) => e)
+    }
+    await fails(() => db.transaction(async () => write())).toThrow("serialization failure")
+    expect(String(await late)).toContain("rolled back")
+    expect(log.filter((l) => l.startsWith("pool:"))).toEqual([])
+
+    failCommit = false
+    log.length = 0
+    await db.transaction(async () => write())
+    expect(await late).toBeUndefined()
+    // after COMMIT held, the late write is an ordinary one, on the pool, after the connection's COMMIT
+    expect(log.indexOf("conn: COMMIT")).toBeLessThan(log.findIndex((l) => l.startsWith("pool:")))
+    expect(log.filter((l) => l.startsWith("conn:") && !l.includes("COMMIT") && !l.includes("START"))).toEqual([])
+  })
+
+  test("SQL: a nested transaction whose savepoint ended while it queued takes its turn on the next one out", async () => {
+    const { db, log } = await sqlDB()
+    await db.transaction(async () => {
+      let inner: Promise<unknown> = Promise.resolve()
+      await db.transaction(async () => {
+        // queued on the savepoint, which is released before its turn comes
+        inner = Promise.resolve(db.transaction(() => db.set("global", "a", "", 1)))
+      })
+      // and one more on the outer transaction at the same time: the two must not interleave
+      await Promise.all([inner, db.transaction(() => db.set("global", "b", "", 2))])
+    })
+    const sp = log.filter((l) => l.includes("SAVEPOINT"))
+    expect(sp).toEqual([
+      "conn: SAVEPOINT s1",
+      "conn: RELEASE SAVEPOINT",
+      "conn: SAVEPOINT s2",
+      "conn: RELEASE SAVEPOINT",
+      "conn: SAVEPOINT s3",
       "conn: RELEASE SAVEPOINT",
     ])
   })

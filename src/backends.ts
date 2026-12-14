@@ -358,7 +358,10 @@ const fromSql = <T extends { value: unknown; kind: number; expires: number }>(r:
  */
 interface Held<T> {
   handle: T
-  state: "open" | "committed" | "rolledBack"
+  /** committing: its COMMIT (or RELEASE) is in flight, and whether it holds is not known yet */
+  state: "open" | "committing" | "committed" | "rolledBack"
+  /** the COMMIT or RELEASE while committing */
+  settled?: Promise<unknown>
   /** the transaction a savepoint is nested in */
   parent?: Held<T>
   /** nested transactions on this one run one at a time: savepoints on one connection must not interleave */
@@ -367,10 +370,37 @@ interface Held<T> {
 
 const current = <T>(h: Held<T> | undefined): T | undefined => {
   if (!h) return undefined
-  if (h.state === "open") return h.handle
+  if (h.state === "open" || h.state === "committing") return h.handle
   if (h.state === "rolledBack")
     throw new DefeatError("This write belongs to a transaction that was rolled back, so it was not made")
   return current(h.parent)
+}
+
+/**
+ * current(), once every COMMIT or RELEASE in the chain has settled: a write that arrives while one is
+ * in flight neither slips onto the pool before it is known to hold, nor onto a connection that is about
+ * to be released. It waits, then goes where the outcome sends it, or is refused if it rolled back.
+ */
+const settledCurrent = <T>(h: Held<T> | undefined): T | undefined | Promise<T | undefined> => {
+  // nothing in flight: answered at once, without a tick in which a rollback could slip in
+  const committing = (s: Held<T> | undefined): Held<T> | undefined =>
+    !s || s.state === "open" || s.state === "rolledBack"
+      ? undefined
+      : s.state === "committing"
+        ? s
+        : committing(s.parent)
+  const waiting = committing(h)
+  if (!waiting) return current(h)
+  return (waiting.settled ?? Promise.resolve()).catch(() => {}).then(() => settledCurrent(h))
+}
+
+/** Ends a transaction or savepoint with its COMMIT or RELEASE, marked as in flight while it runs. */
+const commitWith = async <T>(held: Held<T>, commit: () => Promise<unknown>): Promise<void> => {
+  held.state = "committing"
+  const done = commit()
+  held.settled = done
+  await done
+  held.state = "committed"
 }
 
 /** The open transaction or savepoint current() found the handle of. */
@@ -406,7 +436,9 @@ export class SqlBackend implements Backend {
   private async q(sql: string, params: unknown[] = []) {
     const pool = await this.ready
     let i = 0
-    return (current(this.tx.getStore()) ?? pool).query(this.mysql ? sql : sql.replace(/\?/g, () => `$${++i}`), params)
+    const store = this.tx.getStore()
+    const conn = store?.state === "open" ? current(store) : await settledCurrent(store)
+    return (conn ?? pool).query(this.mysql ? sql : sql.replace(/\?/g, () => `$${++i}`), params)
   }
 
   async row(key: Key, now: number): Promise<Row | undefined> {
@@ -527,20 +559,20 @@ export class SqlBackend implements Backend {
   async transaction<T>(fn: () => MaybePromise<T>): Promise<T> {
     const pool = await this.ready
     const outer = this.tx.getStore()
-    if (outer && current(outer)) {
+    if (outer && (await settledCurrent(outer))) {
       // the transaction (or savepoint) code here writes into: concurrent nested ones queue on it
       const parent = holder(outer)
       const run = async (): Promise<T> => {
-        // after waiting its turn: the transaction may be over by now, its connection no longer ours
-        const conn = current(parent)
-        if (!conn) return this.transaction(fn)
+        // after waiting its turn the savepoint may be over: start again from the code's own place,
+        // so it queues on whichever transaction now holds the connection (or opens one of its own)
+        const conn = await settledCurrent(parent)
+        if (!conn || parent.state !== "open") return this.transaction(fn)
         const name = `s${++this.savepoints}`
         await conn.query(`SAVEPOINT ${name}`)
         const held: Held<Conn> = { handle: conn, state: "open", parent }
         try {
           const result = await this.tx.run(held, fn)
-          held.state = "committed"
-          await conn.query(`RELEASE SAVEPOINT ${name}`)
+          await commitWith(held, () => conn.query(`RELEASE SAVEPOINT ${name}`))
           return result
         } catch (e) {
           held.state = "rolledBack"
@@ -557,8 +589,7 @@ export class SqlBackend implements Backend {
     try {
       await conn.query("START TRANSACTION")
       const result = await this.tx.run(held, fn)
-      held.state = "committed"
-      await conn.query("COMMIT")
+      await commitWith(held, () => conn.query("COMMIT"))
       return result
     } catch (e) {
       held.state = "rolledBack"
@@ -607,8 +638,8 @@ export class MongoBackend implements Backend {
     this.ready.catch(() => {})
   }
 
-  private get session() {
-    return { session: current(this.tx.getStore()) }
+  private async session() {
+    return { session: await settledCurrent(this.tx.getStore()) }
   }
 
   private query(f: Filter, now: number) {
@@ -628,7 +659,10 @@ export class MongoBackend implements Backend {
 
   async row(key: Key, now: number): Promise<Row | undefined> {
     const { vars } = await this.ready
-    return (await vars.findOne({ ...match(key), ...live(now) }, { projection: HIDE, ...this.session })) ?? undefined
+    return (
+      (await vars.findOne({ ...match(key), ...live(now) }, { projection: HIDE, ...(await this.session()) })) ??
+      undefined
+    )
   }
 
   async put(r: Row): Promise<void> {
@@ -636,13 +670,13 @@ export class MongoBackend implements Backend {
     await vars.updateOne(
       match([r.type, r.name, r.guild, r.id]),
       { $set: { value: r.value, kind: r.kind, expires: r.expires } },
-      { upsert: true, ...this.session },
+      { upsert: true, ...(await this.session()) },
     )
   }
 
   async remove(key: Key, now: number): Promise<boolean> {
     const { vars } = await this.ready
-    return (await vars.deleteOne({ ...match(key), ...live(now) }, this.session)).deletedCount > 0
+    return (await vars.deleteOne({ ...match(key), ...live(now) }, await this.session())).deletedCount > 0
   }
 
   async increment(key: Key, initial: number, amount: number, now: number): Promise<number | undefined> {
@@ -661,14 +695,17 @@ export class MongoBackend implements Backend {
           },
         },
       ],
-      { upsert: true, returnDocument: "after", projection: HIDE, ...this.session },
+      { upsert: true, returnDocument: "after", projection: HIDE, ...(await this.session()) },
     )
     return typeof doc?.value === "number" ? doc.value : undefined
   }
 
   async expire(key: Key, expires: number, now: number): Promise<boolean> {
     const { vars } = await this.ready
-    return (await vars.updateOne({ ...match(key), ...live(now) }, { $set: { expires } }, this.session)).matchedCount > 0
+    return (
+      (await vars.updateOne({ ...match(key), ...live(now) }, { $set: { expires } }, await this.session()))
+        .matchedCount > 0
+    )
   }
 
   async leaderboard(scope: Scope, desc: boolean, limit: number, offset: number, now: number) {
@@ -678,7 +715,7 @@ export class MongoBackend implements Backend {
     const rows = await vars
       .find(
         { type, name, guild, value: NUM, ...live(now) },
-        { projection: { _id: 0, id: 1, value: 1 }, ...this.session },
+        { projection: { _id: 0, id: 1, value: 1 }, ...(await this.session()) },
       )
       .sort({ value: dir, id: dir })
       .skip(offset)
@@ -693,38 +730,38 @@ export class MongoBackend implements Backend {
     const op = desc ? "$gt" : "$lt"
     return vars.countDocuments(
       { type, name, guild, $and: [live(now), { $or: [{ value: { [op]: value } }, { value, id: { [op]: id } }] }] },
-      this.session,
+      await this.session(),
     )
   }
 
   async count(scope: Scope, now: number): Promise<number> {
     const { vars } = await this.ready
     const [type, name, guild] = scope
-    return vars.countDocuments({ type, name, guild, value: NUM, ...live(now) }, this.session)
+    return vars.countDocuments({ type, name, guild, value: NUM, ...live(now) }, await this.session())
   }
 
   async find(filter: Filter, now: number): Promise<Row[]> {
     const { vars } = await this.ready
     return vars
-      .find(this.query(filter, now), { projection: HIDE, ...this.session })
+      .find(this.query(filter, now), { projection: HIDE, ...(await this.session()) })
       .sort({ type: 1, name: 1, guild: 1, id: 1 })
       .toArray()
   }
 
   async deleteWhere(filter: Filter, now: number): Promise<number> {
     const { vars } = await this.ready
-    return (await vars.deleteMany(this.query(filter, now), this.session)).deletedCount
+    return (await vars.deleteMany(this.query(filter, now), await this.session())).deletedCount
   }
 
   async wipe(): Promise<void> {
     const { vars, kv } = await this.ready
-    await vars.deleteMany({}, this.session)
-    await kv.deleteMany({}, this.session)
+    await vars.deleteMany({}, await this.session())
+    await kv.deleteMany({}, await this.session())
   }
 
   async kvGet(key: string, now: number): Promise<KvRow | undefined> {
     const { kv } = await this.ready
-    const r = await kv.findOne({ _id: key, ...live(now) }, this.session)
+    const r = await kv.findOne({ _id: key, ...live(now) }, await this.session())
     return r ? { key: r._id, value: r.value, kind: r.kind, expires: r.expires } : undefined
   }
 
@@ -733,19 +770,19 @@ export class MongoBackend implements Backend {
     await kv.updateOne(
       { _id: r.key },
       { $set: { value: r.value, kind: r.kind, expires: r.expires } },
-      { upsert: true, ...this.session },
+      { upsert: true, ...(await this.session()) },
     )
   }
 
   async kvDelete(key: string): Promise<boolean> {
     const { kv } = await this.ready
-    return (await kv.deleteOne({ _id: key }, this.session)).deletedCount > 0
+    return (await kv.deleteOne({ _id: key }, await this.session())).deletedCount > 0
   }
 
   async kvList(prefix: string, now: number): Promise<KvRow[]> {
     const { kv } = await this.ready
     const rows = await kv
-      .find({ _id: { $regex: `^${escapeRegex(prefix)}` }, ...live(now) }, this.session)
+      .find({ _id: { $regex: `^${escapeRegex(prefix)}` }, ...live(now) }, await this.session())
       .sort({ _id: 1 })
       .toArray()
     return rows.map((r) => ({ key: r._id, value: r.value, kind: r.kind, expires: r.expires }))
@@ -760,14 +797,13 @@ export class MongoBackend implements Backend {
   async transaction<T>(fn: () => MaybePromise<T>): Promise<T> {
     const { client } = await this.ready
     // MongoDB has no savepoints: a nested transaction is part of the outer one
-    if (!this.transactions || current(this.tx.getStore())) return fn()
+    if (!this.transactions || (await settledCurrent(this.tx.getStore()))) return fn()
     const session = client.startSession()
     const held: Held<ClientSession> = { handle: session, state: "open" }
     try {
       session.startTransaction()
       const result = await this.tx.run(held, fn)
-      held.state = "committed"
-      await session.commitTransaction()
+      await commitWith(held, () => session.commitTransaction())
       return result
     } catch (e) {
       held.state = "rolledBack"
