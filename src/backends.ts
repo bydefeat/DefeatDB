@@ -53,9 +53,17 @@ export interface Backend {
   kvDelete(key: string): MaybePromise<boolean>
   kvList(prefix: string, now: number): MaybePromise<KvRow[]>
   sweep(now: number): MaybePromise<void>
-  transaction<T>(fn: () => MaybePromise<T>): MaybePromise<T>
+  /**
+   * Runs fn in a transaction, nested in the current one if there is one. When fn fails and the writes it made
+   * were not undone (no transactions on this server, or a nested transaction without savepoints), the backend
+   * sets outcome.rolledBack to false: they stay, so their events still fire.
+   */
+  transaction<T>(fn: () => MaybePromise<T>, outcome?: TxOutcome): MaybePromise<T>
   close(): MaybePromise<void>
 }
+
+/** What became of a transaction that failed: rolledBack false when its writes stayed. */
+export type TxOutcome = { rolledBack?: boolean }
 
 const sqlite = ("Bun" in globalThis ? await import("bun:sqlite") : await import("node:sqlite")) as unknown as {
   Database?: new (path: string, o: object) => Driver
@@ -71,7 +79,18 @@ const LIVE = "(expires = 0 OR expires > ?)"
 const KEY = "type = ? AND name = ? AND guild = ? AND id = ?"
 const EXPIRED = "expires != 0 AND expires <= ?"
 
-const where = (f: Filter, now: number, valueText: string, fold = false): [string, unknown[]] => {
+/**
+ * The number a value filter names, if it is written as one: it matches numeric values by value, since JS and
+ * the databases print some numbers differently (1/3, 1e21, 1.5e-7).
+ */
+export const filterNumber = (v: string): number | undefined => {
+  if (!/^-?(\d+(\.\d*)?|\.\d+)(e[+-]?\d+)?$/i.test(v)) return undefined
+  const n = Number(v)
+  return Number.isFinite(n) ? n : undefined
+}
+
+/** valueNum: the value as a number, NULL unless it is one */
+const where = (f: Filter, now: number, valueText: string, valueNum: string, fold = false): [string, unknown[]] => {
   const like = (col: string) => (fold ? `LOWER(${col}) LIKE LOWER(?)` : `${col} LIKE ?`)
   const parts = [LIVE]
   const params: unknown[] = [now]
@@ -83,11 +102,20 @@ const where = (f: Filter, now: number, valueText: string, fold = false): [string
   if (f.name) add(f.name.includes("%") ? like("name") : "name = ?", f.name)
   if (f.id) add("id = ?", f.id)
   if (f.guildId) add("guild = ?", f.guildId)
-  if (f.value) add(f.value.includes("%") ? like(valueText) : `${valueText} = ?`, f.value)
+  if (f.value) {
+    const n = f.value.includes("%") ? undefined : filterNumber(f.value)
+    if (n === undefined) add(f.value.includes("%") ? like(valueText) : `${valueText} = ?`, f.value)
+    else {
+      parts.push(`(${valueNum} = ? OR (${valueNum} IS NULL AND ${valueText} = ?))`)
+      params.push(n, f.value)
+    }
+  }
   return [parts.join(" AND "), params]
 }
 
 const NUMERIC = "typeof(value) IN ('integer','real')"
+/** value if it is a number, NULL otherwise */
+const SQLITE_NUM = `CASE WHEN ${NUMERIC} THEN value END`
 /** value as text, a whole REAL as an integer: node:sqlite stores every JS number as REAL (5 → 5.0) */
 const SQLITE_TEXT =
   "CASE WHEN typeof(value) = 'real' AND value = CAST(value AS INTEGER) THEN CAST(CAST(value AS INTEGER) AS TEXT) ELSE CAST(value AS TEXT) END"
@@ -183,12 +211,12 @@ export class SqliteBackend implements Backend {
   }
 
   find(filter: Filter, now: number): Row[] {
-    const [cond, params] = where(filter, now, SQLITE_TEXT)
+    const [cond, params] = where(filter, now, SQLITE_TEXT, SQLITE_NUM)
     return this.sql(`SELECT * FROM vars WHERE ${cond} ORDER BY type, name, guild, id`).all(...params) as Row[]
   }
 
   deleteWhere(filter: Filter, now: number): number {
-    const [cond, params] = where(filter, now, SQLITE_TEXT)
+    const [cond, params] = where(filter, now, SQLITE_TEXT, SQLITE_NUM)
     return Number(this.sql(`DELETE FROM vars WHERE ${cond}`).run(...params).changes)
   }
 
@@ -353,8 +381,8 @@ const fromSql = <T extends { value: unknown; kind: number; expires: number }>(r:
 /**
  * A transaction's connection or session as code inside it sees it. Code the transaction started can outlive
  * it ($async, timers): once it committed that code writes where the enclosing code does (the pool, or the
- * outer transaction of a savepoint) instead of a connection that may already serve someone else; once it
- * rolled back that code is refused, so its writes never land outside the transaction.
+ * outer transaction of a savepoint) instead of a connection that may already serve someone else; once it,
+ * or any transaction it is nested in, rolled back that code is refused, so its writes never land outside it.
  */
 interface Held<T> {
   handle: T
@@ -364,16 +392,39 @@ interface Held<T> {
   settled?: Promise<unknown>
   /** the transaction a savepoint is nested in */
   parent?: Held<T>
-  /** nested transactions on this one run one at a time: savepoints on one connection must not interleave */
-  lock?: Promise<unknown>
+  /**
+   * Work on its connection that waits for its turn: nested transactions run one at a time (savepoints on one
+   * connection must not interleave), and its own queries wait while one of them runs, so they never land in
+   * a savepoint that may roll back without them. Its COMMIT or RELEASE waits for all of it.
+   */
+  queue?: Promise<unknown>
+  /** entries of queue waiting or running */
+  busy?: number
+  /** activity on the connection, shared by a transaction and its savepoints */
+  link?: Link
 }
+
+/** When the connection last did something, and how many queries it is running now. */
+type Link = { at: number; running: number }
+
+const refused = () => new DefeatError("This write belongs to a transaction that was rolled back, so it was not made")
+const ended = () =>
+  new DefeatError(
+    "This write belongs to a nested transaction whose enclosing transaction ended before it, so it was not made",
+  )
+
+/** h, or a transaction it is nested in, rolled back. */
+const rolledBack = <T>(h: Held<T> | undefined): boolean => !!h && (h.state === "rolledBack" || rolledBack(h.parent))
+/** h and every transaction it is nested in are still open. */
+const openChain = <T>(h: Held<T> | undefined): boolean => !h || (h.state === "open" && openChain(h.parent))
 
 const current = <T>(h: Held<T> | undefined): T | undefined => {
   if (!h) return undefined
-  if (h.state === "open" || h.state === "committing") return h.handle
-  if (h.state === "rolledBack")
-    throw new DefeatError("This write belongs to a transaction that was rolled back, so it was not made")
-  return current(h.parent)
+  if (rolledBack(h)) throw refused()
+  if (h.state === "committed") return current(h.parent)
+  // an enclosing transaction is over while this one is not: its connection may already serve someone else
+  if (!openChain(h.parent)) throw ended()
+  return h.handle
 }
 
 /**
@@ -399,12 +450,71 @@ const commitWith = async <T>(held: Held<T>, commit: () => Promise<unknown>): Pro
   held.state = "committing"
   const done = commit()
   held.settled = done
-  await done
+  try {
+    await done
+  } catch (e) {
+    // before anything waiting for it hears of the outcome
+    held.state = "rolledBack"
+    throw e
+  }
   held.state = "committed"
 }
 
-/** The open transaction or savepoint current() found the handle of. */
-const holder = <T>(h: Held<T>): Held<T> => (h.state === "open" || !h.parent ? h : holder(h.parent))
+/** How long work waiting for its turn on a connection that does nothing waits before it gives up. */
+const DEADLOCK_TIMEOUT = 10_000
+
+/** Resolves once prev does, or fails once the connection did nothing for timeout ms while it waited. */
+const waitFor = (prev: Promise<unknown>, link: Link | undefined, timeout: number): Promise<void> =>
+  new Promise((resolve, reject) => {
+    let timer: ReturnType<typeof setTimeout> | undefined
+    const check = () => {
+      const idle = link && link.running === 0 ? Date.now() - link.at : 0
+      if (idle < timeout) {
+        timer = setTimeout(check, Math.max(1, timeout - idle))
+        return
+      }
+      reject(
+        new DefeatError(
+          `Gave up waiting for the database connection: the nested transaction using it did nothing for ${timeout} ms. ` +
+            "Two parts of one transaction that wait for each other never finish: await what you started before starting a nested transaction",
+        ),
+      )
+    }
+    timer = setTimeout(check, timeout)
+    prev.then(() => {
+      clearTimeout(timer)
+      resolve()
+    })
+  })
+
+/** Runs f once every earlier entry of h's queue is done, at once when there is none. */
+const turn = <T, R>(h: Held<T>, f: () => Promise<R>, timeout: number): Promise<R> => {
+  let done!: () => void
+  const mine = new Promise<void>((r) => {
+    done = r
+  })
+  const prev = h.busy ? h.queue : undefined
+  h.queue = prev ? prev.then(() => mine) : mine
+  h.busy = (h.busy ?? 0) + 1
+  const finish = () => {
+    h.busy = (h.busy ?? 1) - 1
+    done()
+  }
+  const go = () => {
+    let r: Promise<R>
+    try {
+      r = f()
+    } catch (e) {
+      r = Promise.reject(e)
+    }
+    return r.finally(finish)
+  }
+  if (!prev) return go()
+  return waitFor(prev, h.link, timeout).then(go, (e) => {
+    finish()
+    throw e
+  })
+}
 
 export class SqlBackend implements Backend {
   private readonly tx = new AsyncLocalStorage<Held<Conn>>()
@@ -413,6 +523,12 @@ export class SqlBackend implements Backend {
   private readonly upsertKv: string
   private readonly text: string
   private savepoints = 0
+  /**
+   * How long (ms) work that waits for its turn on a transaction's connection waits while the nested transaction
+   * using it does nothing, before it fails instead of waiting forever (default 10 s): two parts of one
+   * transaction that wait for each other would otherwise never finish.
+   */
+  deadlockTimeout?: number
 
   private readonly mysql: boolean
 
@@ -433,12 +549,44 @@ export class SqlBackend implements Backend {
     this.ready.catch(() => {})
   }
 
+  private get timeout(): number {
+    return this.deadlockTimeout ?? DEADLOCK_TIMEOUT
+  }
+
   private async q(sql: string, params: unknown[] = []) {
     const pool = await this.ready
     let i = 0
-    const store = this.tx.getStore()
-    const conn = store?.state === "open" ? current(store) : await settledCurrent(store)
-    return (conn ?? pool).query(this.mysql ? sql : sql.replace(/\?/g, () => `$${++i}`), params)
+    const text = this.mysql ? sql : sql.replace(/\?/g, () => `$${++i}`)
+    return this.route(this.tx.getStore(), (conn) => (conn ?? pool).query(text, params))
+  }
+
+  /**
+   * Runs a query of code in h where it belongs: on the innermost transaction of its chain still open, in its
+   * turn there (after a nested transaction running on it), or on the pool once they are all over. holding:
+   * it is h's turn already.
+   */
+  private route<R>(h: Held<Conn> | undefined, f: (conn?: Conn) => Promise<R>, holding = false): Promise<R> {
+    if (!h) return f()
+    if (rolledBack(h)) return Promise.reject(refused())
+    if (h.state === "committed") return this.route(h.parent, f)
+    if (h.state === "committing")
+      return (h.settled ?? Promise.resolve()).catch(() => {}).then(() => this.route(h, f, holding))
+    if (!openChain(h.parent)) return Promise.reject(ended())
+    if (holding || !h.busy) return f(h.handle)
+    return turn(h, () => this.route(h, f, true), this.timeout)
+  }
+
+  /** The innermost transaction of h's chain still open, which a nested transaction of code in h goes in. */
+  private async target(h: Held<Conn> | undefined): Promise<Held<Conn> | undefined> {
+    if (!h) return undefined
+    if (rolledBack(h)) throw refused()
+    if (h.state === "committed") return this.target(h.parent)
+    if (h.state === "committing") {
+      await h.settled?.catch(() => {})
+      return this.target(h)
+    }
+    if (!openChain(h.parent)) throw ended()
+    return h
   }
 
   async row(key: Key, now: number): Promise<Row | undefined> {
@@ -513,14 +661,14 @@ export class SqlBackend implements Backend {
   }
 
   async find(filter: Filter, now: number): Promise<Row[]> {
-    const [cond, params] = where(filter, now, this.text, true)
+    const [cond, params] = where(filter, now, this.text, "num", true)
     return (await this.q(`SELECT * FROM vars WHERE ${cond} ORDER BY type, name, guild, id`, params)).rows.map((r) =>
       fromSql<Row>(r),
     )
   }
 
   async deleteWhere(filter: Filter, now: number): Promise<number> {
-    const [cond, params] = where(filter, now, this.text, true)
+    const [cond, params] = where(filter, now, this.text, "num", true)
     return (await this.q(`DELETE FROM vars WHERE ${cond}`, params)).count
   }
 
@@ -556,48 +704,78 @@ export class SqlBackend implements Backend {
     await this.q(`DELETE FROM kv WHERE ${EXPIRED}`, [now])
   }
 
-  async transaction<T>(fn: () => MaybePromise<T>): Promise<T> {
-    const pool = await this.ready
+  async transaction<T>(fn: () => MaybePromise<T>, outcome: TxOutcome = {}): Promise<T> {
+    // nested in an open transaction: it takes its place in the queue there at once, so the outer one's
+    // COMMIT waits for it even when its code started it without waiting for it
     const outer = this.tx.getStore()
-    if (outer && (await settledCurrent(outer))) {
-      // the transaction (or savepoint) code here writes into: concurrent nested ones queue on it
-      const parent = holder(outer)
-      const run = async (): Promise<T> => {
-        // after waiting its turn the savepoint may be over: start again from the code's own place,
-        // so it queues on whichever transaction now holds the connection (or opens one of its own)
-        const conn = await settledCurrent(parent)
-        if (!conn || parent.state !== "open") return this.transaction(fn)
-        const name = `s${++this.savepoints}`
-        await conn.query(`SAVEPOINT ${name}`)
-        const held: Held<Conn> = { handle: conn, state: "open", parent }
+    if (outer && outer.state === "open" && openChain(outer.parent)) return this.savepoint(outer, fn, outcome)
+    const pool = await this.ready
+    const parent = await this.target(outer)
+    if (parent) return this.savepoint(parent, fn, outcome)
+    const reserved = await pool.reserve()
+    const link: Link = { at: Date.now(), running: 0 }
+    const conn: Conn = {
+      query: async (sql, params) => {
+        link.running++
+        link.at = Date.now()
         try {
-          const result = await this.tx.run(held, fn)
-          await commitWith(held, () => conn.query(`RELEASE SAVEPOINT ${name}`))
-          return result
-        } catch (e) {
-          held.state = "rolledBack"
-          await conn.query(`ROLLBACK TO SAVEPOINT ${name}`)
-          throw e
+          return await reserved.query(sql, params)
+        } finally {
+          link.running--
+          link.at = Date.now()
         }
-      }
-      const result = parent.lock ? parent.lock.then(run, run) : run()
-      parent.lock = result.catch(() => {})
-      return result
+      },
+      release: () => reserved.release(),
     }
-    const conn = await pool.reserve()
-    const held: Held<Conn> = { handle: conn, state: "open" }
+    const held: Held<Conn> = { handle: conn, state: "open", link }
     try {
       await conn.query("START TRANSACTION")
       const result = await this.tx.run(held, fn)
-      await commitWith(held, () => conn.query("COMMIT"))
+      // nested transactions its code started and did not await finish first, and nothing slips in after COMMIT
+      await turn(held, () => commitWith(held, () => conn.query("COMMIT")), this.timeout)
       return result
     } catch (e) {
+      // before the round-trip: code it started that is still running must see it at once
       held.state = "rolledBack"
+      outcome.rolledBack = true
       await conn.query("ROLLBACK").catch(() => {})
       throw e
     } finally {
-      conn.release()
+      reserved.release()
     }
+  }
+
+  /** A nested transaction: a savepoint on the connection of the one it is nested in, in its turn there. */
+  private savepoint<T>(parent: Held<Conn>, fn: () => MaybePromise<T>, outcome: TxOutcome): Promise<T> {
+    const run = async (): Promise<T> => {
+      // after waiting its turn the transaction it nests in may be over: start again from the code's own place,
+      // so it queues on whichever transaction now holds the connection (or opens one of its own)
+      if (!openChain(parent)) return this.transaction(fn, outcome)
+      const conn = parent.handle
+      const name = `s${++this.savepoints}`
+      await conn.query(`SAVEPOINT ${name}`)
+      const held: Held<Conn> = { handle: conn, state: "open", parent, link: parent.link }
+      try {
+        const result = await this.tx.run(held, fn)
+        await turn(
+          held,
+          () => {
+            if (!openChain(parent)) throw rolledBack(parent) ? refused() : ended()
+            return commitWith(held, () => conn.query(`RELEASE SAVEPOINT ${name}`))
+          },
+          this.timeout,
+        )
+        return result
+      } catch (e) {
+        held.state = "rolledBack"
+        outcome.rolledBack = true
+        // once the transaction it nests in is over its savepoint went with it, and the connection may serve
+        // someone else: nothing more is sent
+        if (openChain(parent)) await conn.query(`ROLLBACK TO SAVEPOINT ${name}`)
+        throw e
+      }
+    }
+    return turn(parent, run, this.timeout)
   }
 
   async close(): Promise<void> {
@@ -646,7 +824,15 @@ export class MongoBackend implements Backend {
     const value = (v: string) =>
       v.includes("%")
         ? { $regexMatch: { input: { $toString: "$value" }, regex: like(v) } }
-        : { $eq: [{ $toString: "$value" }, v] }
+        : filterNumber(v) !== undefined
+          ? {
+              $cond: [
+                { $isNumber: "$value" },
+                { $eq: ["$value", filterNumber(v)] },
+                { $eq: [{ $toString: "$value" }, v] },
+              ],
+            }
+          : { $eq: [{ $toString: "$value" }, v] }
     return {
       ...live(now),
       ...(f.type && { type: f.type }),
@@ -794,10 +980,18 @@ export class MongoBackend implements Backend {
     await kv.deleteMany({ expires: { $ne: 0, $lte: now } })
   }
 
-  async transaction<T>(fn: () => MaybePromise<T>): Promise<T> {
+  async transaction<T>(fn: () => MaybePromise<T>, outcome: TxOutcome = {}): Promise<T> {
     const { client } = await this.ready
-    // MongoDB has no savepoints: a nested transaction is part of the outer one
-    if (!this.transactions || (await settledCurrent(this.tx.getStore()))) return fn()
+    // MongoDB has no savepoints: a nested transaction is part of the outer one, and a standalone server has
+    // no transactions at all. Either way what fn wrote before it failed stays.
+    if (!this.transactions || (await settledCurrent(this.tx.getStore()))) {
+      try {
+        return await fn()
+      } catch (e) {
+        outcome.rolledBack = false
+        throw e
+      }
+    }
     const session = client.startSession()
     const held: Held<ClientSession> = { handle: session, state: "open" }
     try {
@@ -807,6 +1001,7 @@ export class MongoBackend implements Backend {
       return result
     } catch (e) {
       held.state = "rolledBack"
+      outcome.rolledBack = true
       await session.abortTransaction().catch(() => {})
       throw e
     } finally {

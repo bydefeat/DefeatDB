@@ -195,11 +195,15 @@ for (const [label, target] of BACKENDS) {
       test("transactions roll back data and queued events", async () => {
         const { exec, db, seen } = await setup({}, [{ type: "variableCreate", code: "$record[$data[name]]" }])
         await fails(() => exec("$dbTransaction[$setVar[a;1;1]$setVar[b;1;x]$incrementVar[custom;b;1;1]]")).toThrow()
-        if (!(db.backend instanceof MongoBackend) || db.backend.transactions)
-          expect(await db.has("custom", "a", "1")).toBe(false)
-        expect(seen).toEqual([])
+        const rollsBack = !(db.backend instanceof MongoBackend) || db.backend.transactions
+        if (rollsBack) expect(await db.has("custom", "a", "1")).toBe(false)
+        await Bun.sleep(10)
+        // without transactions (MongoDB on a standalone server) the writes stayed, and so did their events
+        const stayed = rollsBack ? [] : [["a"], ["b"]]
+        expect(seen).toEqual(stayed)
         await exec("$dbTransaction[$setVar[c;1;1]]")
-        expect(seen).toEqual([["c"]])
+        await Bun.sleep(10)
+        expect(seen).toEqual([...stayed, ["c"]])
       })
 
       test.skipIf(!remote || label === "mongodb")("nested transactions roll back only the inner part", async () => {
@@ -853,21 +857,28 @@ describe("second review", () => {
   test("SQL: a nested transaction whose savepoint ended while it queued takes its turn on the next one out", async () => {
     const { db, log } = await sqlDB()
     await db.transaction(async () => {
-      let inner: Promise<unknown> = Promise.resolve()
+      let late: Promise<unknown> = Promise.resolve()
       await db.transaction(async () => {
-        // queued on the savepoint, which is released before its turn comes
-        inner = Promise.resolve(db.transaction(() => db.set("global", "a", "", 1)))
+        // one it does not wait for: the savepoint waits for it before its RELEASE
+        void db.transaction(async () => {
+          await new Promise((r) => setTimeout(r, 10))
+          await db.set("global", "a", "", 1)
+        })
+        // one that queues behind that RELEASE: once it holds, it takes its turn on the outer transaction
+        late = new Promise((r) => setTimeout(r, 5)).then(() => db.transaction(() => db.set("global", "b", "", 2)))
       })
       // and one more on the outer transaction at the same time: the two must not interleave
-      await Promise.all([inner, db.transaction(() => db.set("global", "b", "", 2))])
+      await Promise.all([late, db.transaction(() => db.set("global", "c", "", 3))])
     })
     const sp = log.filter((l) => l.includes("SAVEPOINT"))
     expect(sp).toEqual([
       "conn: SAVEPOINT s1",
-      "conn: RELEASE SAVEPOINT",
       "conn: SAVEPOINT s2",
       "conn: RELEASE SAVEPOINT",
+      "conn: RELEASE SAVEPOINT",
       "conn: SAVEPOINT s3",
+      "conn: RELEASE SAVEPOINT",
+      "conn: SAVEPOINT s4",
       "conn: RELEASE SAVEPOINT",
     ])
   })
@@ -992,5 +1003,336 @@ describe("tenant keys and expired kv", () => {
     withTenant({ guild: undefined, dm: "c1" } as never, () => db.kvSet("x", 1))
     withTenant({ guild: undefined, dm: "c2" } as never, () => expect(db.kvGet("x")).toBeUndefined())
     expect(db.kvGet("tenant:dm-c1:x", false)).toBe(1)
+  })
+})
+
+describe("third review", () => {
+  const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms))
+
+  /** A SqlBackend on a fake pool that answers after a tick, logging the first words and the variable name. */
+  const fake = async (mysql = false) => {
+    const log: string[] = []
+    const handle = (name: string) => ({
+      query: async (sql: string, params?: unknown[]) => {
+        const named = typeof params?.[1] === "string" && /^(INSERT vars|SELECT \*)/.test(sql) ? ` ${params[1]}` : ""
+        log.push(`${name}: ${sql.split(" ").slice(0, 2).join(" ")}${named}`)
+        await sleep(1)
+        return { rows: [], count: 1 }
+      },
+    })
+    const conn = { ...handle("conn"), release: () => log.push("released") }
+    const pool = { ...handle("pool"), reserve: async () => conn, close: async () => {} }
+    const backend = Object.assign(Object.create(SqlBackend.prototype), {
+      tx: new AsyncLocalStorage(),
+      ready: Promise.resolve(pool),
+      mysql,
+      savepoints: 0,
+      upsertVar: "INSERT vars",
+      upsertKv: "INSERT kv",
+    }) as SqlBackend
+    const db = new DefeatDB({ backend })
+    opened.push(db)
+    await db.sweep()
+    log.length = 0
+    const events: string[] = []
+    db.listeners.add((e, d) => events.push(`${e}:${d.name}`))
+    return { db, log, events, backend }
+  }
+
+  /** A MongoBackend on stub collections: every write succeeds, nothing is ever found. */
+  const fakeMongo = (transactions: boolean) => {
+    const cursor = { sort: () => cursor, skip: () => cursor, limit: () => cursor, toArray: async () => [] }
+    const collection = new Proxy(
+      {},
+      {
+        get: (_t, key) =>
+          key === "find" ? () => cursor : async () => (key === "findOne" ? null : { deletedCount: 0, matchedCount: 0 }),
+      },
+    )
+    const session = {
+      startTransaction: () => {},
+      commitTransaction: async () => {},
+      abortTransaction: async () => {},
+      endSession: async () => {},
+    }
+    const backend = Object.assign(Object.create(MongoBackend.prototype), {
+      transactions,
+      tx: new AsyncLocalStorage(),
+      ready: Promise.resolve({
+        client: { startSession: () => session, close: async () => {} },
+        vars: collection,
+        kv: collection,
+      }),
+    }) as MongoBackend
+    const db = new DefeatDB({ backend })
+    opened.push(db)
+    const events: string[] = []
+    db.listeners.add((e, d) => events.push(`${e}:${d.name}`))
+    return { db, events }
+  }
+
+  test("SQL: a nested transaction still running when the outer one rolls back writes nothing more", async () => {
+    const { db, log } = await fake()
+    let inner: Promise<unknown> = Promise.resolve()
+    await fails(() =>
+      db.transaction(() => {
+        inner = Promise.resolve(
+          db.transaction(async () => {
+            await sleep(10)
+            await db.set("global", "ghost", "", 1)
+          }),
+        ).then(
+          () => "ok",
+          (e) => e,
+        )
+        // fails once the nested one runs its savepoint
+        const failFast = sleep(3).then(() => {
+          throw new Error("fail fast")
+        })
+        return Promise.all([inner, failFast])
+      }),
+    ).toThrow("fail fast")
+    expect(String(await inner)).toContain("rolled back")
+    await sleep(10)
+    expect(log.slice(log.indexOf("conn: ROLLBACK"))).toEqual(["conn: ROLLBACK", "released"])
+    expect(log.filter((l) => l.includes("ghost"))).toEqual([])
+  })
+
+  test("SQL: a nested transaction that was not awaited finishes before the outer one commits", async () => {
+    const { db, log, events } = await fake()
+    let inner: Promise<unknown> = Promise.resolve()
+    await db.transaction(async () => {
+      inner = Promise.resolve(
+        db.transaction(async () => {
+          await sleep(10)
+          await db.set("global", "a", "", 1)
+        }),
+      )
+      await db.set("global", "o", "", 1)
+    })
+    await inner
+    await sleep(10)
+    expect(log.filter((l) => !l.startsWith("conn: SELECT"))).toEqual([
+      "conn: START TRANSACTION",
+      "conn: SAVEPOINT s1",
+      "conn: INSERT vars a",
+      "conn: RELEASE SAVEPOINT",
+      "conn: INSERT vars o",
+      "conn: COMMIT",
+      "released",
+    ])
+    expect(events).toEqual(["variableCreate:a", "variableCreate:o"])
+  })
+
+  test("SQL: a write of the outer transaction waits for a nested one, so its rollback cannot take it", async () => {
+    const { db, log, events } = await fake()
+    await db.transaction(async () => {
+      const [inner, outer] = await Promise.allSettled([
+        db.transaction(async () => {
+          await sleep(5)
+          throw new Error("inner")
+        }),
+        db.set("global", "outer", "", 1),
+      ])
+      expect(inner.status).toBe("rejected")
+      expect(outer.status).toBe("fulfilled")
+    })
+    expect(log.indexOf("conn: INSERT vars outer")).toBeGreaterThan(log.indexOf("conn: ROLLBACK TO"))
+    expect(log.indexOf("conn: INSERT vars outer")).toBeLessThan(log.indexOf("conn: COMMIT"))
+    expect(events).toEqual(["variableCreate:outer"])
+  })
+
+  test("SQL: a failed nested transaction drops only its own events", async () => {
+    const { db, events } = await fake()
+    await db.transaction(async () => {
+      await Promise.allSettled([
+        db.transaction(() => db.set("global", "a", "", 1)),
+        db.transaction(async () => {
+          await db.set("global", "b", "", 1)
+          throw new Error("inner")
+        }),
+      ])
+      await db.set("global", "c", "", 1)
+    })
+    expect(events).toEqual(["variableCreate:a", "variableCreate:c"])
+  })
+
+  test("SQL: nested transactions that wait for each other fail instead of hanging", async () => {
+    for (const mysql of [false, true]) {
+      const { db, log, backend } = await fake(mysql)
+      backend.deadlockTimeout = 30
+      await fails(() =>
+        db.transaction(async () => {
+          // started from the outer transaction, so it queues behind the nested one below, which waits for it
+          const job = (async () => {
+            await sleep(5)
+            if (mysql) await db.increment("global", "n")
+            else await db.transaction(() => db.set("global", "x", "", 1))
+          })()
+          await db.transaction(async () => {
+            await job
+          })
+        }),
+      ).toThrow(/Gave up waiting/)
+      expect(log.at(-1)).toBe("released")
+      expect(log).toContain("conn: ROLLBACK")
+    }
+  })
+
+  test("MongoDB without transactions: a failed transaction's writes stay, and so do their events", async () => {
+    const { db, events } = fakeMongo(false)
+    let later: (() => unknown) | undefined
+    await fails(() =>
+      db.transaction(async () => {
+        await db.set("global", "a", "", 1)
+        later = AsyncResource.bind(() => db.set("global", "b", "", 1))
+        throw new Error("x")
+      }),
+    ).toThrow("x")
+    await later?.()
+    expect(events).toEqual(["variableCreate:a", "variableCreate:b"])
+  })
+
+  test("MongoDB: a failed nested transaction is part of the outer one, its writes and events included", async () => {
+    const { db, events } = fakeMongo(true)
+    await db.transaction(async () => {
+      let later: (() => unknown) | undefined
+      await fails(() =>
+        db.transaction(async () => {
+          await db.set("global", "a", "", 1)
+          later = AsyncResource.bind(() => db.set("global", "b", "", 1))
+          throw new Error("inner")
+        }),
+      ).toThrow("inner")
+      await later?.()
+    })
+    expect(events).toEqual(["variableCreate:a", "variableCreate:b"])
+  })
+
+  test("a value filter matches numbers JS prints differently from SQLite", () => {
+    const db = new DefeatDB({ path: ":memory:" })
+    opened.push(db)
+    const values = [1 / 3, 1e21, 1.5e-7, -0.1, 5]
+    for (const [i, v] of values.entries()) db.set("custom", "n", String(i), v)
+    db.set("custom", "s", "1", "1e+21")
+    for (const v of values) expect((db.find({ value: String(v), name: "n" }) as unknown as unknown[]).length).toBe(1)
+    expect((db.find({ value: "1e+21" }) as unknown as unknown[]).length).toBe(2)
+    expect((db.find({ value: "abc" }) as unknown as unknown[]).length).toBe(0)
+    expect(db.deleteWhere({ value: String(1 / 3) })).toBe(1)
+  })
+
+  test("$bulkSetVar refuses global variables, which have no IDs", async () => {
+    const ext = defeatDB({ path: ":memory:" })
+    opened.push(ext.db)
+    const client = new DefeatClient({ token: "t", extensions: [ext] })
+    const exec = (code: string) =>
+      run(compile(code, client.registry), { data: { client, container: new Container(), message: MSG, args: [] } })
+    await fails(() => exec('$bulkSetVar[global;x;{"a":1}]')).toThrow(/global variables have none/)
+    expect(await exec("$getGlobalVar[x;none]")).toBe("none")
+  })
+
+  test("a listener that throws is reported; the write stands and the other events still fire", () => {
+    const db = new DefeatDB({ path: ":memory:" })
+    opened.push(db)
+    const errors: unknown[] = []
+    const seen: string[] = []
+    db.onError = (e) => errors.push(e)
+    db.listeners.add(() => {
+      throw new Error("listener")
+    })
+    db.listeners.add((_e, d) => seen.push(d.name))
+    expect(
+      db.transaction(() => {
+        db.set("global", "a", "", 1)
+        db.set("global", "b", "", 1)
+        return 7
+      }),
+    ).toBe(7)
+    db.set("global", "c", "", 1)
+    expect(seen).toEqual(["a", "b", "c"])
+    expect(errors.map(String)).toEqual(["Error: listener", "Error: listener", "Error: listener"])
+    expect(db.get("global", "c")).toBe(1)
+  })
+
+  test("TTLs too long to store are clamped to a time every database keeps exactly", () => {
+    const db = new DefeatDB({ path: ":memory:" })
+    opened.push(db)
+    const backend = db.backend as SqliteBackend
+    db.set("global", "a", "", 1, "", 1e300)
+    db.set("global", "b", "", 1)
+    db.expire("global", "b", "", Number.POSITIVE_INFINITY)
+    db.kvSet("k", 1, 1e300)
+    db.import({
+      version: 1,
+      vars: [{ type: "global", name: "c", id: "", guildId: "", value: 1, expires: 1e300 }],
+      kv: [],
+    })
+    for (const name of ["a", "b", "c"])
+      expect(Number.isSafeInteger(backend.row(["global", name, "", ""], 0)?.expires)).toBe(true)
+    expect(Number.isSafeInteger(backend.kvGet("k", 0)?.expires)).toBe(true)
+    expect(db.get("global", "a")).toBe(1)
+  })
+
+  describe("sandbox store quota", () => {
+    const quotaSetup = async (tenantLimits: { storeKeys?: number; storeBytes?: number }) => {
+      const ext = defeatDB({ path: ":memory:" })
+      opened.push(ext.db)
+      const client = new DefeatClient({ token: "t", extensions: [ext], sandbox: true, tenantLimits })
+      await ext.setup?.(client)
+      const exec = (code: string, guild: string) => {
+        const message = { ...MSG, guild_id: guild, channel_id: `c-${guild}` }
+        return client.runScript(compile(code, client.registry, client.compileOptions), {
+          client,
+          container: new Container(),
+          message,
+          event: message,
+          args: [],
+        })
+      }
+      return { db: ext.db, client, exec }
+    }
+
+    test("variables and cooldowns of a guild stay within its key limit", async () => {
+      const { exec, client } = await quotaSetup({ storeKeys: 3 })
+      await exec("$setUserVar[a;1]$setVar[b;x;1]$userCooldown[daily;1d]", "g1")
+      await fails(() => exec("$setGlobalVar[c;1]", "g1")).toThrow(/sandbox quota/)
+      await fails(() => exec("$incrementVar[user;n]", "g1")).toThrow(/sandbox quota/)
+      await fails(() => exec("$guildCooldown[raid;1d]", "g1")).toThrow(/sandbox quota/)
+      // overwriting takes no new key, and another guild has a budget of its own
+      expect(await exec("$setUserVar[a;2]$getUserVar[a]", "g1")).toBe("2")
+      expect(await exec("$setGlobalVar[c;1]$getGlobalVar[c]", "g2")).toBe("1")
+      // deleting frees room
+      expect(await exec("$deleteVar[b;x]$setGlobalVar[c;1]$getGlobalVar[c]", "g1")).toBe("true1")
+      client.destroy()
+    })
+
+    test("a value too large for the byte limit is refused", async () => {
+      const { exec, client } = await quotaSetup({ storeBytes: 100 })
+      await exec("$setUserVar[a;short]", "g1")
+      await fails(() => exec(`$setUserVar[b;${"x".repeat(200)}]`, "g1")).toThrow(/sandbox quota/)
+      expect(await exec("$getUserVar[b;;none]", "g1")).toBe("none")
+      client.destroy()
+    })
+
+    test("concurrent writes on an async backend cannot all pass", async () => {
+      const sqlite = new DefeatDB({ path: ":memory:" })
+      opened.push(sqlite)
+      const slow = new Proxy(sqlite.backend, {
+        get(target, key, receiver) {
+          const v = Reflect.get(target, key, receiver)
+          if (typeof v !== "function" || key === "transaction") return v
+          return (...args: unknown[]) =>
+            new Promise((r) => setTimeout(() => r(v.apply(target, args)), Math.random() * 5))
+        },
+      }) as SqliteBackend
+      const db = new DefeatDB({ backend: slow })
+      opened.push(db)
+      db.limits = { storeKeys: 3, storeBytes: Number.POSITIVE_INFINITY }
+      const results = await withTenant({ guild: "g1" }, () =>
+        Promise.allSettled(Array.from({ length: 6 }, (_, i) => db.set("custom", "k", String(i), i))),
+      )
+      expect(results.filter((r) => r.status === "fulfilled")).toHaveLength(3)
+      expect((await db.find()).length).toBe(3)
+    })
   })
 })

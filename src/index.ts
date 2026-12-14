@@ -1,4 +1,4 @@
-import { AsyncLocalStorage } from "node:async_hooks"
+import { AsyncLocalStorage, AsyncResource } from "node:async_hooks"
 import {
   type Arg,
   arg,
@@ -27,7 +27,16 @@ import {
   type Value,
 } from "@bydefeat/defeatscript"
 
-import { type Backend, type Driver, openSqlite, openUrl, type Row, SqliteBackend } from "./backends"
+import {
+  type Backend,
+  type Driver,
+  type KvRow,
+  openSqlite,
+  openUrl,
+  type Row,
+  SqliteBackend,
+  type TxOutcome,
+} from "./backends"
 
 export {
   type Backend,
@@ -40,6 +49,7 @@ export {
   SqlBackend,
   SqliteBackend,
   type Statement,
+  type TxOutcome,
 } from "./backends"
 
 export const VAR_TYPES = ["user", "member", "channel", "role", "guild", "message", "global", "custom"] as const
@@ -124,8 +134,10 @@ const keyOf = (tenant: Tenant): string => {
 }
 const VAR_KEY = /^var:(user|guild|global):([^:]*):([\s\S]*)$/
 const whole = (n: number) => Math.min(Number.MAX_SAFE_INTEGER, Math.max(0, Math.trunc(n) || 0))
-/** When a TTL from now runs out, in whole ms (PostgreSQL and MySQL store it as BIGINT), 0 for none. */
-const expiry = (ttl: number, now = Date.now()) => (ttl > 0 ? Math.round(now + ttl) : 0)
+/** A time in whole ms that every database stores exactly (PostgreSQL and MySQL as BIGINT). */
+const time = (t: number) => Math.max(-Number.MAX_SAFE_INTEGER, Math.min(Number.MAX_SAFE_INTEGER, Math.round(t) || 0))
+/** When a TTL from now runs out, 0 for none; a TTL too long to store is as good as none running out. */
+const expiry = (ttl: number, now = Date.now()) => (ttl > 0 ? time(now + ttl) : 0)
 /** A value as a backup holds it: bigints as tagged strings, so they survive JSON. */
 const backupValue = (v: Value): { value: Value; bigint?: true } =>
   typeof v === "bigint" ? { value: String(v), bigint: true } : { value: v }
@@ -155,26 +167,69 @@ const seq = <T>(items: readonly T[], f: (item: T) => MaybePromise<unknown>, i = 
 
 type Pending = [DBEvent, Change, Change | undefined, Tenant | undefined]
 
+/** The most a sandbox tenant's data in DefeatDB may take: the client's store limits. */
+export type StoreLimits = { storeKeys: number; storeBytes: number }
+
+/** A tenant's stored keys and bytes, as last counted and kept up to date since. */
+interface Usage {
+  keys: number
+  bytes: number
+  /** what writes in flight may add, held for them so concurrent writes cannot all pass */
+  heldKeys: number
+  heldBytes: number
+  /** when it was last counted from the database, 0 before */
+  at: number
+  /** the count in flight, and what writes added while it ran (it may have missed them) */
+  counting?: Promise<void>
+  since?: { keys: number; bytes: number }
+}
+
+/** How often at most a tenant's use is counted again before a write is refused (expired rows go uncounted). */
+const RECOUNT_MS = 5_000
+
+/** Bytes of a value as JSON text, as the client's store counts them. */
+const jsonSize = (v: Value): number =>
+  JSON.stringify(v, (_, x) => (typeof x === "bigint" ? x.toString() : x))?.length ?? 0
+const rowSize = (type: VarType, name: string, id: string, value: Value): number =>
+  type.length + name.length + id.length + 2 + jsonSize(value)
+
 /** One transaction, or a nested one inside it, as code running inside it sees it. */
 interface TxState {
-  /** events waiting for the outermost transaction to commit, shared by nested ones */
+  /**
+   * Events of its writes, waiting for it to commit. Then they go to the transaction it is nested in, or
+   * fire if it was the outermost; if it rolls back they are dropped, and nobody else's with them.
+   */
   pending: Pending[]
-  /** this transaction failed or refused its code: anything still running from it must not write */
+  /** this transaction rolled back or refused its code: anything still running from it must not write */
   aborted: boolean
-  /** the outermost transaction is over: later writes from code it started are ordinary writes */
+  /** over: events of code it started that outlives it go where its own went */
   done: boolean
   parent?: TxState
 }
 
-const outermost = (tx: TxState): TxState => (tx.parent ? outermost(tx.parent) : tx)
 const abortedChain = (tx: TxState | undefined): boolean => !!tx && (tx.aborted || abortedChain(tx.parent))
+/** The innermost transaction of tx's chain still running, which events of code in tx wait in. */
+const collecting = (tx: TxState | undefined): TxState | undefined => (!tx?.done ? tx : collecting(tx.parent))
 
 export class DefeatDB {
   readonly backend: Backend
   readonly variables = new Map<string, VarSpec>()
   readonly listeners = new Set<Listener>()
+  /**
+   * Told of an error a listener threw. The change it was told of was made all the same, and the other
+   * listeners and events still run. The extension reports them to the client; otherwise console.error.
+   */
+  onError: (error: unknown) => void = (error) => console.error(error)
   private readonly queue = new AsyncLocalStorage<TxState>()
   private readonly sweeper: ReturnType<typeof setInterval>
+  /**
+   * Under sandbox: what each tenant's variables and key-value entries (cooldowns) may take, a budget of their
+   * own next to the client's store. Set by the extension from the client's tenantLimits; undefined: no limit.
+   */
+  limits?: StoreLimits
+  private readonly usage = new Map<string, Usage>()
+  /** Runs fn outside any transaction: a tenant's use is counted from what is committed. */
+  private readonly detached = AsyncResource.bind(<T>(fn: () => T): T => fn())
 
   constructor(options: DefeatDBOptions = {}) {
     const problems: string[] = []
@@ -224,8 +279,33 @@ export class DefeatDB {
     if (abortedChain(tx)) return
     const tenant = currentTenant()
     const shown = (c: Change): Change => ({ ...c, guildId: c.guildId.startsWith(TENANT_PART) ? "" : c.guildId })
-    if (tx && !outermost(tx).done) tx.pending.push([event, shown(data), old && shown(old), tenant])
-    else for (const l of this.listeners) l(event, shown(data), old && shown(old), tenant)
+    const item: Pending = [event, shown(data), old && shown(old), tenant]
+    const waiting = collecting(tx)
+    if (waiting) waiting.pending.push(item)
+    else this.fire([item])
+  }
+
+  /** Tells every listener of the events, in order; one that throws is reported and the rest still run. */
+  private fire(events: Pending[]): void {
+    for (const [event, data, old, tenant] of events)
+      for (const l of this.listeners) {
+        try {
+          l(event, data, old, tenant)
+        } catch (e) {
+          try {
+            this.onError(e)
+          } catch {}
+        }
+      }
+  }
+
+  /** A transaction is over and its writes stayed: its events go to the one it is nested in, or fire. */
+  private deliver(tx: TxState): void {
+    const events = tx.pending.splice(0)
+    if (abortedChain(tx.parent)) return
+    const waiting = collecting(tx.parent)
+    if (waiting) waiting.pending.push(...events)
+    else this.fire(events)
   }
 
   /**
@@ -262,30 +342,148 @@ export class DefeatDB {
       throw new DefeatError("This write belongs to a transaction that was rolled back, so it was not made")
   }
 
+  /** The current sandbox tenant and its use, when its data is limited. */
+  private quota(): { tenant: Tenant; usage: Usage; limits: StoreLimits } | undefined {
+    const tenant = currentTenant()
+    const limits = this.limits
+    if (!tenant || !limits) return undefined
+    if (limits.storeKeys === Number.POSITIVE_INFINITY && limits.storeBytes === Number.POSITIVE_INFINITY)
+      return undefined
+    const key = keyOf(tenant)
+    let usage = this.usage.get(key)
+    if (!usage) {
+      // forget the oldest tenants first: one entry per DM channel ever seen must not pile up
+      if (this.usage.size >= 10_000)
+        for (const [k, u] of this.usage) if (!u.heldKeys && this.usage.delete(k) && this.usage.size < 9_000) break
+      usage = { keys: 0, bytes: 0, heldKeys: 0, heldBytes: 0, at: 0 }
+      this.usage.set(key, usage)
+    }
+    return { tenant, usage, limits }
+  }
+
+  /** Counts a tenant's rows, in its partitions, and key-value entries, under its prefix, from the database. */
+  private countUsage(tenant: Tenant, u: Usage): MaybePromise<void> {
+    if (u.counting) return u.counting
+    const name = keyOf(tenant)
+    const prefix = `tenant:${name}:`
+    const since = { keys: 0, bytes: 0 }
+    u.since = since
+    const now = Date.now()
+    const vars = (guild: string | undefined) => (guild ? this.backend.find({ guildId: guild }, now) : [])
+    const done = this.detached(() =>
+      then(vars(`${TENANT_PART}${name}`), (own) =>
+        then(vars(tenant.guild), (guild) =>
+          then(this.backend.kvList(prefix, now), (kv: KvRow[]) => {
+            const rows = [...own, ...guild]
+            u.keys = rows.length + kv.length + since.keys
+            u.bytes =
+              rows.reduce((n, r) => n + rowSize(r.type, r.name, r.id, decode(r.value, r.kind)), 0) +
+              kv.reduce((n, r) => n + r.key.length - prefix.length + jsonSize(decode(r.value, r.kind)), 0) +
+              since.bytes
+            u.at = Date.now()
+          }),
+        ),
+      ),
+    )
+    if (!(done instanceof Promise)) {
+      u.since = undefined
+      return
+    }
+    u.counting = done.finally(() => {
+      u.counting = undefined
+      u.since = undefined
+    })
+    return u.counting
+  }
+
+  /** Records a change of the current tenant's use that was made. */
+  private used(keys: number, bytes: number): void {
+    const q = this.quota()
+    if (!q?.usage.at) return
+    const u = q.usage
+    u.keys = Math.max(0, u.keys + keys)
+    u.bytes = Math.max(0, u.bytes + bytes)
+    if (u.since) {
+      u.since.keys += keys
+      u.since.bytes += bytes
+    }
+  }
+
+  /**
+   * Holds room for a write of the current tenant that adds keys and bytes, or refuses it once the tenant's
+   * data would go over its limits (counted again first, at most every few seconds, so expired data frees
+   * its room). The returned function is called with whether the write was made.
+   */
+  private reserve(keys: number, size: () => number): MaybePromise<((made: boolean) => void) | undefined> {
+    const q = this.quota()
+    if (!q) return undefined
+    const { tenant, usage: u, limits } = q
+    const bytes = size()
+    const fits = () =>
+      (keys <= 0 || u.keys + u.heldKeys + keys <= limits.storeKeys) &&
+      (bytes <= 0 || u.bytes + u.heldBytes + bytes <= limits.storeBytes)
+    const hold = () => {
+      u.heldKeys += keys
+      u.heldBytes += bytes
+      return (made: boolean) => {
+        u.heldKeys -= keys
+        u.heldBytes -= bytes
+        if (made) this.used(keys, bytes)
+      }
+    }
+    const refuse = (): never => {
+      throw new DefeatError(
+        `${tenant.guild ? "This server" : "This DM"}'s scripts would store more than ${limits.storeKeys} keys or ${limits.storeBytes} bytes: the sandbox quota is reached`,
+      )
+    }
+    return then(u.at ? undefined : this.countUsage(tenant, u), () => {
+      if (fits()) return hold()
+      if (Date.now() - u.at < RECOUNT_MS) refuse()
+      return then(this.countUsage(tenant, u), () => (fits() ? hold() : refuse()))
+    })
+  }
+
+  /** Runs a write that changes the current tenant's use by keys and size() bytes, within its limits. */
+  private within<T>(keys: number, size: () => number, write: () => MaybePromise<T>): MaybePromise<T> {
+    return then(this.reserve(keys, size), (held) => {
+      // the transaction may have rolled back while the room was looked for
+      this.writable()
+      return attempt(
+        write,
+        (r) => {
+          held?.(true)
+          return r
+        },
+        (e) => {
+          held?.(false)
+          throw e
+        },
+      )
+    })
+  }
+
   transaction<T>(fn: () => MaybePromise<T>): MaybePromise<T> {
     this.writable()
-    const outer = this.queue.getStore()
-    const nested = !!outer && !outermost(outer).done
-    const tx: TxState = nested
-      ? { pending: outer.pending, aborted: false, done: false, parent: outer }
-      : { pending: [], aborted: false, done: false }
-    const mark = tx.pending.length
+    const tx: TxState = { pending: [], aborted: false, done: false, parent: this.queue.getStore() }
+    const outcome: TxOutcome = {}
     return attempt(
-      () => this.queue.run(tx, () => this.backend.transaction(fn)),
+      () => this.queue.run(tx, () => this.backend.transaction(fn, outcome)),
       (result) => {
-        if (!nested) {
-          tx.done = true
-          for (const [event, data, old, tenant] of tx.pending.splice(0))
-            for (const l of this.listeners) l(event, data, old, tenant)
-        }
+        tx.done = true
+        this.deliver(tx)
         return result
       },
       (e) => {
-        // a nested transaction rolls back to its savepoint only and the outer one may still commit, but
-        // code the failed one started must not write into the outer one
-        tx.pending.length = mark
-        tx.aborted = true
-        if (!nested) tx.done = true
+        tx.done = true
+        // without a rollback (MongoDB on a standalone server, or nested there) its writes stayed: so do their
+        // events, and code it started may go on writing like the rest of the code around it
+        if (outcome.rolledBack === false) this.deliver(tx)
+        else {
+          // a nested transaction rolls back to its savepoint only and the outer one may still commit, but
+          // code the failed one started must not write into the outer one
+          tx.pending.length = 0
+          tx.aborted = true
+        }
         throw e
       },
     )
@@ -303,7 +501,7 @@ export class DefeatDB {
   }
 
   private old(type: VarType, name: string, id: string, guild: string): MaybePromise<Row | undefined> {
-    return this.listeners.size ? this.row(type, name, id, guild) : undefined
+    return this.listeners.size || this.quota() ? this.row(type, name, id, guild) : undefined
   }
 
   private changed(type: VarType, name: string, id: string, guild: string, value: Value, old?: Row): void {
@@ -334,8 +532,12 @@ export class DefeatDB {
     return then(this.old(type, name, id, guild), (old) => {
       // the transaction may have rolled back while the old value was read
       this.writable()
-      return then(this.backend.put({ type, name, guild, id, value: stored, kind, expires: expiry(ttl) }), () =>
-        this.changed(type, name, id, guild, v, old),
+      const size = () => rowSize(type, name, id, v) - (old ? rowSize(type, name, id, decode(old.value, old.kind)) : 0)
+      return then(
+        this.within(old ? 0 : 1, size, () =>
+          this.backend.put({ type, name, guild, id, value: stored, kind, expires: expiry(ttl) }),
+        ),
+        () => this.changed(type, name, id, guild, v, old),
       )
     })
   }
@@ -346,7 +548,11 @@ export class DefeatDB {
     return then(this.old(type, name, id, guild), (old) => {
       this.writable()
       return then(this.backend.remove([type, name, guild, id], Date.now()), (gone) => {
-        if (old) this.emit("variableDelete", { type, name, id, guildId: guild, value: decode(old.value, old.kind) })
+        if (old) {
+          const value = decode(old.value, old.kind)
+          if (gone && this.quota()) this.used(-1, -rowSize(type, name, id, value))
+          this.emit("variableDelete", { type, name, id, guildId: guild, value })
+        }
         return gone
       })
     })
@@ -363,11 +569,21 @@ export class DefeatDB {
     const initial = (typeof base === "number" ? base : 0) + amount
     return then(this.old(type, name, id, guild), (old) => {
       this.writable()
-      return then(this.backend.increment([type, name, guild, id], initial, amount, Date.now()), (n) => {
-        if (n === undefined) throw new DefeatError(`Variable "${name}" does not hold a number`)
-        this.changed(type, name, id, guild, n, old)
-        return n
-      })
+      const size = (v: Value) => rowSize(type, name, id, v)
+      return then(
+        this.within(
+          old ? 0 : 1,
+          () => (old ? 0 : size(initial)),
+          () => this.backend.increment([type, name, guild, id], initial, amount, Date.now()),
+        ),
+        (n) => {
+          if (n === undefined) throw new DefeatError(`Variable "${name}" does not hold a number`)
+          // a number that grew or shrank by a few digits: counted, not checked
+          if (this.quota()) this.used(0, size(n) - (old ? size(decode(old.value, old.kind)) : size(initial)))
+          this.changed(type, name, id, guild, n, old)
+          return n
+        },
+      )
     })
   }
 
@@ -466,6 +682,11 @@ export class DefeatDB {
   }
 
   bulkSet(type: VarType, name: string, entries: [string, Value][], guild = ""): MaybePromise<number> {
+    // a global variable has no ID: each entry would be a row nothing reads
+    if (type === "global" && entries.some(([id]) => id !== ""))
+      throw new DefeatError(
+        "$bulkSetVar sets a variable for many IDs, and global variables have none: use $setGlobalVar",
+      )
     return this.transaction(() =>
       then(
         seq(entries, ([id, value]) => this.set(type, name, id, value, guild)),
@@ -491,17 +712,28 @@ export class DefeatDB {
 
   kvSet(key: string, value: Value, ttl = 0, scoped = true): MaybePromise<void> {
     this.writable()
-    if (scoped) [key] = this.kvKey(key)
+    let cut = 0
+    if (scoped) [key, cut] = this.kvKey(key)
     const [stored, kind] = encode(value)
-    return this.backend.kvPut({ key, value: stored, kind, expires: expiry(ttl) })
+    const put = () => this.backend.kvPut({ key, value: stored, kind, expires: expiry(ttl) })
+    if (!scoped || !this.quota()) return put()
+    const size = (v: Value) => key.length - cut + jsonSize(v)
+    return then(this.backend.kvGet(key, Date.now()), (old) =>
+      this.within(old ? 0 : 1, () => size(value) - (old ? size(decode(old.value, old.kind)) : 0), put),
+    )
   }
 
   kvDelete(key: string, scoped = true): MaybePromise<boolean> {
     this.writable()
-    if (scoped) [key] = this.kvKey(key)
+    let cut = 0
+    if (scoped) [key, cut] = this.kvKey(key)
     // an entry past its expiry is gone already: it is cleared, but did not exist to delete
     return then(this.backend.kvGet(key, Date.now()), (live) =>
-      then(this.backend.kvDelete(key), (deleted) => deleted && live !== undefined && live !== null),
+      then(this.backend.kvDelete(key), (deleted) => {
+        const gone = deleted && live !== undefined && live !== null
+        if (gone && scoped && this.quota()) this.used(-1, -(key.length - cut + jsonSize(decode(live.value, live.kind))))
+        return gone
+      }),
     )
   }
 
@@ -570,7 +802,7 @@ export class DefeatDB {
               id: r.id,
               value,
               kind,
-              expires: Math.round(Number(r.expires) || 0),
+              expires: time(Number(r.expires)),
             })
           }),
           () =>
@@ -579,7 +811,7 @@ export class DefeatDB {
                 if (!isObject(r) || !str(r.key) || r.value === undefined)
                   throw new DefeatError(`Invalid backup entry ${JSON.stringify(r)}`)
                 const [value, kind] = encode(restored(r))
-                return this.backend.kvPut({ key: r.key, value, kind, expires: Math.round(Number(r.expires) || 0) })
+                return this.backend.kvPut({ key: r.key, value, kind, expires: time(Number(r.expires)) })
               }),
               () => backup.vars.length + backup.kv.length,
             ),
@@ -1047,6 +1279,9 @@ export function defeatDB(options: DefeatDBOptions = {}): Extension & { db: Defea
       events: DB_EVENTS,
       store: db.store,
       setup(client: DefeatClient) {
+        db.onError = (error) => client.report(error)
+        // a guild's variables and cooldowns count against limits of their own, as large as its store's
+        if (client.options.sandbox) db.limits = client.quotas.limits
         // handlers of a change run as the sandbox tenant whose code made it, not as whatever guild the
         // change's fields suggest. A change made by the bot's own code (no tenant) runs as the guild it
         // belongs to; one of no guild belongs to no tenant, so no sandboxed handler may see it.
