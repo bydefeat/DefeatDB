@@ -113,6 +113,15 @@ const coerce = (type: ValueType, name: string, v: Value): Value => {
 
 /** Partition of rows that belong to no guild (user, global, custom...) for one sandbox tenant. */
 const TENANT_PART = "@tenant:"
+
+/**
+ * A tenant's name in keys, as DefeatScript's tenantKey gives it: its guild, or for a DM its channel
+ * (each DM is a tenant of its own), so the client's tenant store and these partitions line up.
+ */
+const keyOf = (tenant: Tenant): string => {
+  const dm = (tenant as Tenant & { dm?: string }).dm
+  return tenant.guild ?? (dm ? `dm-${dm}` : "dm")
+}
 const VAR_KEY = /^var:(user|guild|global):([^:]*):([\s\S]*)$/
 const whole = (n: number) => Math.min(Number.MAX_SAFE_INTEGER, Math.max(0, Math.trunc(n) || 0))
 /** When a TTL from now runs out, in whole ms (PostgreSQL and MySQL store it as BIGINT), 0 for none. */
@@ -227,7 +236,7 @@ export class DefeatDB {
   private part(guild: string): string {
     const tenant = currentTenant()
     if (!tenant) return guild
-    const own = `${TENANT_PART}${tenant.guild ?? "dm"}`
+    const own = `${TENANT_PART}${keyOf(tenant)}`
     if (!guild || guild === own) return own
     if (guild !== tenant.guild) throw new DefeatError(`Data of guild ${guild} is outside this script's sandbox`)
     return guild
@@ -238,7 +247,7 @@ export class DefeatDB {
     const tenant = currentTenant()
     if (!tenant) return [key, 0]
     // always prefixed, like the client's tenant store: a key that looks prefixed already is still the tenant's own
-    const prefix = `tenant:${tenant.guild ?? "dm"}:`
+    const prefix = `tenant:${keyOf(tenant)}:`
     return [prefix + key, prefix.length]
   }
 
@@ -490,7 +499,10 @@ export class DefeatDB {
   kvDelete(key: string, scoped = true): MaybePromise<boolean> {
     this.writable()
     if (scoped) [key] = this.kvKey(key)
-    return this.backend.kvDelete(key)
+    // an entry past its expiry is gone already: it is cleared, but did not exist to delete
+    return then(this.backend.kvGet(key, Date.now()), (live) =>
+      then(this.backend.kvDelete(key), (deleted) => deleted && live !== undefined && live !== null),
+    )
   }
 
   kvList(prefix: string, scoped = true): MaybePromise<[string, Value][]> {

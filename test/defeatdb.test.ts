@@ -925,3 +925,23 @@ describe("second review", () => {
     expect(Number.isInteger(backend.kvGet("k", 0)?.expires)).toBe(true)
   })
 })
+
+describe("tenant keys and expired kv", () => {
+  test("deleting an expired kv entry reports nothing deleted", async () => {
+    const db = new DefeatDB({ path: ":memory:" })
+    opened.push(db)
+    db.kvSet("k", "v", 1)
+    await new Promise((r) => setTimeout(r, 20))
+    expect(db.kvDelete("k")).toBe(false)
+    db.kvSet("k2", "v")
+    expect(db.kvDelete("k2")).toBe(true)
+  })
+
+  test("each DM is a tenant of its own, keyed like DefeatScript's tenant store", () => {
+    const db = new DefeatDB({ path: ":memory:" })
+    opened.push(db)
+    withTenant({ guild: undefined, dm: "c1" } as never, () => db.kvSet("x", 1))
+    withTenant({ guild: undefined, dm: "c2" } as never, () => expect(db.kvGet("x")).toBeUndefined())
+    expect(db.kvGet("tenant:dm-c1:x", false)).toBe(1)
+  })
+})
