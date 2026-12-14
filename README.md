@@ -127,7 +127,7 @@ Only numeric values are ranked. Ties are ordered by ID.
 | `$getDB` | every record. Aliases `$getDataBase`, `$getRecords` |
 | `$wipeDB` | delete everything. Aliases `$deleteDB`, `$clearDB` |
 | `$dbPing[full?]` | ms for a query. Alias `$dbLatency` |
-| `$dbTransaction[code]` | all writes in `code` commit together or roll back on error; events fire after commit. Code must be synchronous on SQLite |
+| `$dbTransaction[code]` | all writes in `code` commit together or roll back on error; events fire after commit. Code must be synchronous on SQLite: asynchronous code is rolled back and its later writes are refused |
 | `$dbExport` `$dbImport[json;clear?]` | JSON backup and restore (import emits no events) |
 
 ## Benchmarks
@@ -155,5 +155,7 @@ defeatDB({ url: "mongodb://localhost:27017/bot" })
 ```
 
 Tables (`vars`, `kv`) or collections are created on first use. On Bun, PostgreSQL and MySQL use the built-in `Bun.SQL`. On Node and Deno install the driver: `postgres` or `mysql2`. MongoDB always needs `mongodb`. These are optional peer dependencies, loaded only when that URL is used.
+
+Under DefeatScript's `sandbox` option every guild gets its own data: user, global and custom variables, leaderboards, searches, `$deleteRecords`, `$wipeDB` and cooldowns only see what that guild's scripts wrote, and `$dbExport`/`$dbImport` are refused. Outside the sandbox nothing changes. `definitions()` returns the extension's functions without opening a database, for tools such as the language server.
 
 SQLite stays synchronous. The other databases are asynchronous, which DefeatScript handles transparently, so `$dbTransaction` code may await there. `$incrementVar` and every write are single atomic upserts on all of them. Transactions use the database's default isolation, so do read-then-write in `$incrementVar` rather than in a transaction. MongoDB transactions need a replica set; on a standalone server the code runs without rollback. MySQL keys are limited to 255 characters for names and IDs.
