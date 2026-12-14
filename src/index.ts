@@ -7,6 +7,7 @@ import {
   contextGuild,
   contextUser,
   currentMessage,
+  currentTenant,
   type DefeatClient,
   DefeatError,
   defineExtension,
@@ -107,6 +108,8 @@ const coerce = (type: ValueType, name: string, v: Value): Value => {
   }
 }
 
+/** Partition of rows that belong to no guild (user, global, custom...) for one sandbox tenant. */
+const TENANT_PART = "\u0000tenant:"
 const VAR_KEY = /^var:(user|guild|global):([^:]*):([\s\S]*)$/
 const whole = (n: number) => Math.max(0, Math.trunc(n) || 0)
 
@@ -133,11 +136,20 @@ const seq = <T>(items: readonly T[], f: (item: T) => MaybePromise<unknown>, i = 
 
 type Pending = [DBEvent, Change, Change | undefined]
 
+/** One transaction as code running inside it sees it. */
+interface TxState {
+  pending: Pending[]
+  /** the transaction failed or refused its code: anything still running from it must not write */
+  aborted: boolean
+  /** the transaction is over: later writes from code it started are ordinary writes */
+  done: boolean
+}
+
 export class DefeatDB {
   readonly backend: Backend
   readonly variables = new Map<string, VarSpec>()
   readonly listeners = new Set<Listener>()
-  private readonly queue = new AsyncLocalStorage<Pending[]>()
+  private readonly queue = new AsyncLocalStorage<TxState>()
   private readonly sweeper: ReturnType<typeof setInterval>
 
   constructor(options: DefeatDBOptions = {}) {
@@ -183,23 +195,66 @@ export class DefeatDB {
   }
 
   private emit(event: DBEvent, data: Change, old?: Change): void {
-    const queue = this.queue.getStore()
-    if (queue) queue.push([event, data, old])
-    else for (const l of this.listeners) l(event, data, old)
+    const tx = this.queue.getStore()
+    const shown = (c: Change): Change => ({ ...c, guildId: c.guildId.startsWith(TENANT_PART) ? "" : c.guildId })
+    if (tx && !tx.done) tx.pending.push([event, shown(data), old && shown(old)])
+    else for (const l of this.listeners) l(event, shown(data), old && shown(old))
+  }
+
+  /**
+   * The partition a row is stored under. Under a sandbox tenant, rows of no guild go to a partition of the
+   * tenant's own, and a guild partition must be the tenant's guild: one guild's script never reaches
+   * another guild's data, its user and global variables included.
+   */
+  private part(guild: string): string {
+    const tenant = currentTenant()
+    if (!tenant) return guild
+    const own = `${TENANT_PART}${tenant.guild ?? "dm"}`
+    if (!guild || guild === own) return own
+    if (guild !== tenant.guild) throw new DefeatError(`Data of guild ${guild} is outside this script's sandbox`)
+    return guild
+  }
+
+  /** Under a sandbox tenant, key-value entries live under the same prefix the client's tenant store uses. */
+  private kvKey(key: string): [string, number] {
+    const tenant = currentTenant()
+    if (!tenant) return [key, 0]
+    const prefix = `tenant:${tenant.guild ?? "dm"}:`
+    return key.startsWith(prefix) ? [key, 0] : [prefix + key, prefix.length]
+  }
+
+  /** Refuses database-wide operations inside a sandboxed run. */
+  private whole(what: string): void {
+    if (currentTenant()) throw new DefeatError(`${what} works on the whole database, which a sandboxed script cannot`)
+  }
+
+  /** Refuses writes from code a failed transaction started, which would otherwise land outside it. */
+  private writable(): void {
+    if (this.queue.getStore()?.aborted)
+      throw new DefeatError("This write belongs to a transaction that was rolled back, so it was not made")
   }
 
   transaction<T>(fn: () => MaybePromise<T>): MaybePromise<T> {
+    this.writable()
     const outer = this.queue.getStore()
-    const queue = outer ?? []
-    const mark = queue.length
+    const tx: TxState = outer && !outer.done ? outer : { pending: [], aborted: false, done: false }
+    const mark = tx.pending.length
     return attempt(
-      () => this.queue.run(queue, () => this.backend.transaction(fn)),
+      () => this.queue.run(tx, () => this.backend.transaction(fn)),
       (result) => {
-        if (!outer) for (const [event, data, old] of queue) this.emit(event, data, old)
+        if (tx !== outer) {
+          tx.done = true
+          for (const [event, data, old] of tx.pending.splice(0)) for (const l of this.listeners) l(event, data, old)
+        }
         return result
       },
       (e) => {
-        queue.length = mark
+        tx.pending.length = mark
+        // a nested transaction rolls back to its savepoint only; the outer one may still commit
+        if (tx !== outer) {
+          tx.aborted = true
+          tx.done = true
+        }
         throw e
       },
     )
@@ -228,16 +283,20 @@ export class DefeatDB {
   }
 
   has(type: VarType, name: string, id = "", guild = ""): MaybePromise<boolean> {
+    guild = this.part(guild)
     return then(this.row(type, name, id, guild), (r) => r !== undefined)
   }
 
   get(type: VarType, name: string, id = "", guild = "", fallback?: Value): MaybePromise<Value | null> {
+    guild = this.part(guild)
     return then(this.row(type, name, id, guild), (r) =>
       r ? decode(r.value, r.kind) : fallback !== undefined ? fallback : this.defaultOf(name),
     )
   }
 
   set(type: VarType, name: string, id: string, value: Value, guild = "", ttl = 0): MaybePromise<void> {
+    this.writable()
+    guild = this.part(guild)
     const spec = this.variables.get(name)
     const v = spec ? coerce(spec.type, name, value) : value
     const [stored, kind] = encode(v)
@@ -250,6 +309,8 @@ export class DefeatDB {
   }
 
   delete(type: VarType, name: string, id = "", guild = ""): MaybePromise<boolean> {
+    this.writable()
+    guild = this.part(guild)
     return then(this.old(type, name, id, guild), (old) =>
       then(this.backend.remove([type, name, guild, id]), (gone) => {
         if (old) this.emit("variableDelete", { type, name, id, guildId: guild, value: decode(old.value, old.kind) })
@@ -259,6 +320,8 @@ export class DefeatDB {
   }
 
   increment(type: VarType, name: string, id = "", amount = 1, guild = ""): MaybePromise<number> {
+    this.writable()
+    guild = this.part(guild)
     if (!Number.isFinite(amount)) throw new DefeatError(`Cannot increment by ${amount}`)
     const spec = this.variables.get(name)
     if (spec && spec.type !== "number" && spec.type !== "any")
@@ -275,11 +338,14 @@ export class DefeatDB {
   }
 
   expire(type: VarType, name: string, id = "", ttl = 0, guild = ""): MaybePromise<boolean> {
+    this.writable()
+    guild = this.part(guild)
     const now = Date.now()
     return this.backend.expire([type, name, guild, id], ttl > 0 ? now + ttl : 0, now)
   }
 
   ttl(type: VarType, name: string, id = "", guild = ""): MaybePromise<number> {
+    guild = this.part(guild)
     return then(this.row(type, name, id, guild), (r) => (r?.expires ? Math.max(0, r.expires - Date.now()) : 0))
   }
 
@@ -295,6 +361,7 @@ export class DefeatDB {
   ): MaybePromise<{ id: string; value: number; position: number }[]> {
     limit = whole(limit)
     offset = whole(offset)
+    guild = this.part(guild)
     if (!limit) return []
     return then(this.backend.leaderboard([type, name, guild], order !== "asc", limit, offset, Date.now()), (rows) =>
       rows.map((r, i) => ({ id: r.id, value: r.value, position: offset + i + 1 })),
@@ -302,6 +369,7 @@ export class DefeatDB {
   }
 
   rank(type: VarType, name: string, id: string, { guild = "", order = "desc" } = {}): MaybePromise<number> {
+    guild = this.part(guild)
     return then(this.row(type, name, id, guild), (mine) =>
       typeof mine?.value !== "number"
         ? 0
@@ -310,6 +378,7 @@ export class DefeatDB {
   }
 
   count(type: VarType, name: string, guild = ""): MaybePromise<number> {
+    guild = this.part(guild)
     return this.backend.count([type, name, guild], Date.now())
   }
 
@@ -323,11 +392,22 @@ export class DefeatDB {
   })
 
   find(filter: Filter = {}): MaybePromise<DBRecord[]> {
-    return then(this.backend.find(filter, Date.now()), (rows) => rows.map(this.toRecord))
+    const tenant = currentTenant()
+    if (!tenant) return then(this.backend.find(filter, Date.now()), (rows) => rows.map(this.toRecord))
+    // a tenant sees its own rows only, its no-guild partition shown as no guild
+    const own = this.part("")
+    const { guildId, ...rest } = filter
+    return then(this.backend.find(rest, Date.now()), (rows) =>
+      rows
+        .filter((r) => r.guild === own || (!!tenant.guild && r.guild === tenant.guild))
+        .map((r) => ({ ...this.toRecord(r), guildId: r.guild === own ? "" : r.guild }))
+        .filter((r) => guildId === undefined || guildId === "" || r.guildId === guildId),
+    )
   }
 
   deleteWhere(filter: Filter = {}): MaybePromise<number> {
-    if (!this.listeners.size) return this.backend.deleteWhere(filter, Date.now())
+    this.writable()
+    if (!this.listeners.size && !currentTenant()) return this.backend.deleteWhere(filter, Date.now())
     return this.transaction(() =>
       then(this.find(filter), (records) => {
         let n = 0
@@ -353,25 +433,34 @@ export class DefeatDB {
   }
 
   wipe(): MaybePromise<void> {
-    return this.backend.wipe()
+    this.writable()
+    if (!currentTenant()) return this.backend.wipe()
+    // a tenant's wipe removes its own variables and key-value entries only
+    return then(this.deleteWhere(), () => then(this.kvList(""), (rows) => seq(rows, ([key]) => this.kvDelete(key))))
   }
 
   kvGet(key: string): MaybePromise<Value | undefined> {
+    ;[key] = this.kvKey(key)
     return then(this.backend.kvGet(key, Date.now()), (r) => (r ? decode(r.value, r.kind) : undefined))
   }
 
   kvSet(key: string, value: Value, ttl = 0): MaybePromise<void> {
+    this.writable()
+    ;[key] = this.kvKey(key)
     const [stored, kind] = encode(value)
     return this.backend.kvPut({ key, value: stored, kind, expires: ttl > 0 ? Date.now() + ttl : 0 })
   }
 
   kvDelete(key: string): MaybePromise<boolean> {
+    this.writable()
+    ;[key] = this.kvKey(key)
     return this.backend.kvDelete(key)
   }
 
   kvList(prefix: string): MaybePromise<[string, Value][]> {
-    return then(this.backend.kvList(prefix, Date.now()), (rows) =>
-      rows.map((r): [string, Value] => [r.key, decode(r.value, r.kind)]),
+    const [full, cut] = this.kvKey(prefix)
+    return then(this.backend.kvList(full, Date.now()), (rows) =>
+      rows.map((r): [string, Value] => [r.key.slice(cut), decode(r.value, r.kind)]),
     )
   }
 
@@ -396,6 +485,7 @@ export class DefeatDB {
   }
 
   export(): MaybePromise<Backup> {
+    this.whole("$dbExport")
     return then(this.find(), (vars) =>
       then(this.backend.kvList("", Date.now()), (kv) => ({
         version: 1 as const,
@@ -406,6 +496,8 @@ export class DefeatDB {
   }
 
   import(backup: Backup, clear = false): MaybePromise<number> {
+    this.whole("$dbImport")
+    this.writable()
     if (!isObject(backup) || backup.version !== 1 || !Array.isArray(backup.vars) || !Array.isArray(backup.kv))
       throw new DefeatError("Invalid DefeatDB backup")
     const str = (v: unknown) => typeof v === "string"
@@ -879,9 +971,10 @@ export function functions(db: DefeatDB): FunctionDef[] {
       args: [arg.lazy()],
       run: (_ctx, code) => db.transaction(() => code()),
     }),
-    defineFunction({ name: "$dbExport", run: () => db.export() as unknown as Value }),
+    defineFunction({ name: "$dbExport", tier: "admin", run: () => db.export() as unknown as Value }),
     defineFunction({
       name: "$dbImport",
+      tier: "admin",
       args: [arg.string(), arg.bool().optional()],
       run: (_ctx, json, clear) => {
         let backup: Backup

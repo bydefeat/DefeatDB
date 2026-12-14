@@ -554,3 +554,103 @@ describe("review fixes", () => {
     expect(results.filter((r) => r === "blocked")).toHaveLength(9)
   })
 })
+
+describe("sandbox tenants", () => {
+  const tenantSetup = () => {
+    const ext = defeatDB({ path: ":memory:" })
+    opened.push(ext.db)
+    const client = new DefeatClient({ token: "t", extensions: [ext], sandbox: true })
+    const exec = (code: string, guild: string | undefined) => {
+      const message = { ...MSG, guild_id: guild, channel_id: guild ? `c-${guild}` : "dm1" }
+      return client.runScript(compile(code, client.registry, client.compileOptions), {
+        client,
+        container: new Container(),
+        message,
+        event: message,
+        args: [],
+      })
+    }
+    return { db: ext.db, client, exec }
+  }
+
+  test("user, global and custom variables of one guild are invisible to another", async () => {
+    const { db, exec } = tenantSetup()
+    await exec("$setUserVar[coins;10]$setGlobalVar[motd;hi]$setVar[x;a;1]$incrementVar[user;n;5]", "g1")
+    expect(await exec("$getUserVar[coins;;none]|$getGlobalVar[motd;none]|$getVar[x;a;none]", "g2")).toBe(
+      "none|none|none",
+    )
+    expect(await exec("$getUserVar[coins;;none]|$getGlobalVar[motd;none]|$getVar[x;a;none]|$getUserVar[n]", "g1")).toBe(
+      "10|hi|1|5",
+    )
+    // outside the sandbox the framework still sees everything
+    expect((await db.find()).length).toBe(4)
+  })
+
+  test("leaderboards, searches and wipes stay inside the tenant", async () => {
+    const { db, exec } = tenantSetup()
+    await exec("$setUserVar[score;5]", "g1")
+    await exec("$setUserVar[score;9]$setMemberVar[lvl;2]", "g2")
+    expect(await exec("$userLeaderboard[score]", "g1")).toBe("1. u1 ~ 5")
+    expect(await exec("$searchDB[score]", "g1")).toContain('"value":5')
+    expect(await exec("$searchDB[score]", "g1")).not.toContain('"value":9')
+    await exec("$wipeDB", "g1")
+    expect(await exec("$getUserVar[score;;none]|$getMemberVar[lvl;;;none]", "g2")).toBe("9|2")
+    expect((await db.find()).length).toBe(2)
+  })
+
+  test("another guild's partition and whole-database functions are refused", async () => {
+    const { exec, client } = tenantSetup()
+    await fails(() => exec("$getMemberVar[lvl;u1;g2]", "g1")).toThrow(/sandbox/)
+    expect(() => compile("$dbExport", client.registry, client.compileOptions)).toThrow()
+    expect(() => compile("$dbImport[{}]", client.registry, client.compileOptions)).toThrow()
+  })
+
+  test("cooldowns are per tenant", async () => {
+    const { exec } = tenantSetup()
+    expect(await exec("$userCooldown[daily;1d;wait]ok", "g1")).toBe("ok")
+    expect(await exec("$userCooldown[daily;1d;wait]ok", "g1")).toBe("wait")
+    expect(await exec("$userCooldown[daily;1d;wait]ok", "g2")).toBe("ok")
+  })
+})
+
+describe("$dbTransaction on SQLite", () => {
+  test("async code is refused and nothing it does afterwards is written", async () => {
+    const db = new DefeatDB({ path: ":memory:" })
+    opened.push(db)
+    let late: unknown
+    await fails(() =>
+      db.transaction(async () => {
+        await db.set("global", "a", "", 1)
+        await new Promise((r) => setTimeout(r, 5))
+        try {
+          await db.set("global", "b", "", 2)
+        } catch (e) {
+          late = e
+        }
+      }),
+    ).toThrow(/synchronous/)
+    await new Promise((r) => setTimeout(r, 20))
+    expect(await db.get("global", "a")).toBe(null)
+    expect(await db.get("global", "b")).toBe(null)
+    expect(String(late)).toContain("rolled back")
+  })
+
+  test("events of a committed transaction fire once, a rolled back one fires none", async () => {
+    const db = new DefeatDB({ path: ":memory:" })
+    opened.push(db)
+    const events: string[] = []
+    db.listeners.add((e, d) => events.push(`${e}:${d.name}`))
+    db.transaction(() => {
+      db.set("global", "a", "", 1)
+      db.set("global", "a", "", 2)
+    })
+    expect(() =>
+      db.transaction(() => {
+        db.set("global", "b", "", 1)
+        throw new Error("no")
+      }),
+    ).toThrow("no")
+    expect(events).toEqual(["variableCreate:a", "variableUpdate:a"])
+    expect(await db.get("global", "b")).toBe(null)
+  })
+})
