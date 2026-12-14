@@ -1004,3 +1004,13 @@ export function defeatDB(options: DefeatDBOptions = {}): Extension & { db: Defea
     }),
   }
 }
+
+/**
+ * The extension's functions for tools such as the language server, from an in-memory database: no file is
+ * opened. Bots use defeatDB().
+ */
+export const definitions = (): Extension => {
+  const ext = defeatDB({ path: ":memory:" })
+  void ext.db.close()
+  return ext
+}
