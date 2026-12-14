@@ -1,0 +1,39 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: DefeatDB
+      - name: Checkout DefeatScript (SHA-256 repository)
+        run: |
+          git init -q --object-format=sha256 DefeatScript
+          cd DefeatScript
+          git remote add origin https://github.com/bydefeat/DefeatScript
+          git fetch -q --depth=1 origin main
+          git checkout -q --detach FETCH_HEAD
+      - uses: oven-sh/setup-bun@v2
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: bun install --frozen-lockfile && bun run build
+        working-directory: DefeatScript
+      - run: bun install --frozen-lockfile
+        working-directory: DefeatDB
+      - run: bun run lint
+        working-directory: DefeatDB
+      - run: bun run typecheck
+        working-directory: DefeatDB
+      - run: bun test
+        working-directory: DefeatDB
+      - run: bun run build
+        working-directory: DefeatDB
+      - run: node test/smoke.mjs
+        working-directory: DefeatDB
