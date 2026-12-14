@@ -518,3 +518,39 @@ describe("sqlite only", () => {
     expect(() => new DefeatDB({ url: "redis://x" })).toThrow('Unsupported database URL scheme "redis"')
   })
 })
+
+describe("review fixes", () => {
+  const withBackend = (backend?: SqliteBackend) => {
+    const ext = defeatDB(backend ? { backend } : { path: ":memory:" })
+    opened.push(ext.db)
+    const client = new DefeatClient({ token: "t", extensions: [ext] })
+    const exec = (code: string) =>
+      run(compile(code, client.registry), { data: { client, container: new Container(), message: MSG, args: [] } })
+    return { ext, exec }
+  }
+
+  test("$deleteRecords with every filter empty deletes nothing and says why", async () => {
+    const { exec } = withBackend()
+    await exec("$setVar[a;x;1]")
+    await fails(() => exec("$deleteRecords[]")).toThrow(/at least one filter/)
+    await fails(() => exec("$let[x;]$deleteRecords[$get[x]]")).toThrow(/at least one filter/)
+    expect(await exec("$getVar[a;x]")).toBe("1")
+  })
+
+  test("concurrent cooldowns on an async backend let exactly one run through", async () => {
+    const sqlite = new DefeatDB({ path: ":memory:" })
+    opened.push(sqlite)
+    // the same backend, but every call resolves on a later tick like a network database would
+    const slow = new Proxy(sqlite.backend, {
+      get(target, key, receiver) {
+        const v = Reflect.get(target, key, receiver)
+        if (typeof v !== "function" || key === "transaction") return v
+        return (...args: unknown[]) => new Promise((r) => setTimeout(() => r(v.apply(target, args)), Math.random() * 5))
+      },
+    }) as SqliteBackend
+    const { exec } = withBackend(slow)
+    const results = await Promise.all(Array.from({ length: 10 }, () => exec("$globalCooldown[daily;1d;blocked]passed")))
+    expect(results.filter((r) => r === "passed")).toHaveLength(1)
+    expect(results.filter((r) => r === "blocked")).toHaveLength(9)
+  })
+})

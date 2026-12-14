@@ -689,6 +689,21 @@ export function functions(db: DefeatDB): FunctionDef[] {
       },
     })
 
+  const locks = new Map<string, Promise<unknown>>()
+  /** Runs fn after every earlier fn for the same key has settled; synchronous when nothing is queued. */
+  const exclusive = <T>(key: string, fn: () => T | Promise<T>): T | Promise<T> => {
+    const prev = locks.get(key)
+    const result = prev ? prev.then(fn, fn) : fn()
+    if (!(result instanceof Promise)) return result
+    const tail = result.then(
+      () => {},
+      () => {},
+    )
+    locks.set(key, tail)
+    tail.then(() => locks.get(key) === tail && locks.delete(key))
+    return result
+  }
+
   const cooldowns = (label: string, type: VarType, extra: Arg[]): FunctionDef[] => {
     const lower = label.toLowerCase()
     const key = (ctx: Ctx, fn: string, name: string, rest: unknown[]) => {
@@ -697,21 +712,28 @@ export function functions(db: DefeatDB): FunctionDef[] {
       return `cd:${[name, lower, ...(type === "member" ? [guild, id] : [id])].join("_")}`
     }
     const left = (k: string) => then(db.kvGet(k), (v) => Math.max(0, Number(v ?? 0) - Date.now()))
+    // check and set as one step per key: with an async backend two runs could otherwise both see no
+    // cooldown and both pass (it does not cover several processes sharing one database)
+    const claim = (k: string, ms: () => number) =>
+      exclusive(k, () =>
+        then(left(k), (remaining) => (remaining > 0 ? remaining : then(db.kvSet(k, Date.now() + ms(), ms()), () => 0))),
+      )
     return [
       defineFunction({
         name: `$${lower}Cooldown`,
         args: [arg.string(), arg.string(), arg.lazy().optional(), ...extra],
         run: (ctx, name, time, code, ...rest): Result | Promise<Result> => {
           const k = key(ctx, `$${lower}Cooldown`, name, rest)
-          return then(left(k), (remaining) => {
-            if (remaining > 0) {
+          const ms = parseDuration(time)
+          return then(
+            claim(k, () => ms),
+            (remaining) => {
+              if (remaining <= 0) return null
               if (!code) return new Signal("stop")
               ctx.scope.set("cooldown", remaining)
               return then(code(), (r) => (r instanceof Signal ? r : new Signal("return", stringify(r))))
-            }
-            const ms = parseDuration(time)
-            return then(db.kvSet(k, Date.now() + ms, ms), () => null)
-          })
+            },
+          )
         },
       }),
       defineFunction({
@@ -841,8 +863,12 @@ export function functions(db: DefeatDB): FunctionDef[] {
       defineFunction({
         name: "$deleteRecords",
         args: [opt(), opt(), typed().optional(), opt(), opt()],
-        run: (_ctx, name, id, type, value, guildId) =>
-          db.deleteWhere({ name, id, type: type as VarType | undefined, value, guildId }),
+        run: (_ctx, name, id, type, value, guildId) => {
+          // every filter empty (often a variable that happened to be empty) would delete every record
+          if (![name, id, type, value, guildId].some(Boolean))
+            throw new DefeatError("$deleteRecords needs at least one filter, use $wipeDB to delete everything")
+          return db.deleteWhere({ name, id, type: type as VarType | undefined, value, guildId })
+        },
       }),
       "$deleteVars",
       "$deleteVariables",
