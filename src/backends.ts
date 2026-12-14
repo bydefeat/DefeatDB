@@ -284,7 +284,7 @@ const load = async <T>(name: string, f: () => Promise<T>): Promise<T> => {
     return await f()
   } catch (e) {
     throw new DefeatError(
-      `@bydefeat/defeatdb needs the "${name}" package for this database: npm install ${name}`,
+      `@bydefeat/defeat.db needs the "${name}" package for this database: npm install ${name}`,
       undefined,
       undefined,
       {

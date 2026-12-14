@@ -1,4 +1,4 @@
-# @bydefeat/defeatdb
+# @bydefeat/defeat.db
 
 The official database extension for [DefeatScript](https://github.com/bydefeat/DefeatScript).
 
@@ -13,14 +13,14 @@ The official database extension for [DefeatScript](https://github.com/bydefeat/D
 ## Install
 
 ```sh
-bun add @bydefeat/defeatdb
+bun add @bydefeat/defeat.db
 ```
 
 ## Usage
 
 ```ts
 import { DefeatClient } from "@bydefeat/defeatscript"
-import { defeatDB } from "@bydefeat/defeatdb"
+import { defeatDB } from "@bydefeat/defeat.db"
 
 const db = defeatDB({
   path: "data/bot.sqlite",

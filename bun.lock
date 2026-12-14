@@ -3,7 +3,7 @@
   "configVersion": 1,
   "workspaces": {
     "": {
-      "name": "@bydefeat/defeatdb",
+      "name": "@bydefeat/defeat.db",
       "dependencies": {
         "@bydefeat/defeatscript": "file:../DefeatScript",
       },

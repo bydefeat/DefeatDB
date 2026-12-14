@@ -249,7 +249,7 @@ export class DefeatDB {
         problems.push((e as Error).message)
       }
     }
-    if (problems.length) throw new Error(`@bydefeat/defeatdb: invalid variables:\n${problems.join("\n")}`)
+    if (problems.length) throw new Error(`@bydefeat/defeat.db: invalid variables:\n${problems.join("\n")}`)
     this.backend =
       options.backend ??
       (options.url
@@ -1274,7 +1274,7 @@ export function defeatDB(options: DefeatDBOptions = {}): Extension & { db: Defea
   return {
     db,
     ...defineExtension({
-      name: "@bydefeat/defeatdb",
+      name: "@bydefeat/defeat.db",
       functions: functions(db),
       events: DB_EVENTS,
       store: db.store,

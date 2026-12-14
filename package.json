@@ -1,5 +1,5 @@
 {
-  "name": "@bydefeat/defeatdb",
+  "name": "@bydefeat/defeat.db",
   "version": "0.0.0",
   "description": "Official database extension for DefeatScript: SQLite, PostgreSQL, MySQL and MongoDB, typed values, atomic ops, leaderboards.",
   "type": "module",
