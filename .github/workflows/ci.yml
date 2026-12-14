@@ -26,7 +26,7 @@ jobs:
       mongo:
         image: mongo:8
         ports: ["27017:27017"]
-        options: --health-cmd "mongosh --quiet --eval 'db.runCommand({ ping: 1 })'" --health-interval 5s --health-timeout 5s --health-retries 20
+        options: --health-cmd "mongosh --quiet --eval 1" --health-interval 5s --health-timeout 5s --health-retries 20
     env:
       DEFEATDB_PG_URL: postgres://postgres@127.0.0.1:5432/defeatdb_test
       DEFEATDB_MYSQL_URL: mysql://root@127.0.0.1:3306/defeatdb_test
