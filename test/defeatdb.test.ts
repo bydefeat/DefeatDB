@@ -8,10 +8,13 @@ import {
   type Command,
   Container,
   compile,
+  currentTenant,
   DefeatClient,
   defineFunction,
   run,
+  type Tenant,
   type Value,
+  withTenant,
 } from "@bydefeat/defeatscript"
 import { DefeatDB, type DefeatDBOptions, defeatDB, MongoBackend, SqlBackend, type SqliteBackend } from "@/index"
 
@@ -753,5 +756,172 @@ describe("sandbox: events and schedules", () => {
     const keys = (await ext.db.store.list("schedule:")).map(([k]) => k)
     expect(keys).toEqual(["schedule:g1/later"])
     client.destroy()
+  })
+})
+
+describe("second review", () => {
+  /** A SqlBackend on a fake pool that answers every query after a tick, logging the first words of each. */
+  const fakeSql = () => {
+    const log: string[] = []
+    const handle = (name: string) => ({
+      query: async (sql: string) => {
+        log.push(`${name}: ${sql.split(" ").slice(0, 2).join(" ")}`)
+        await new Promise((r) => setTimeout(r, 1))
+        return { rows: [], count: 1 }
+      },
+    })
+    const conn = { ...handle("conn"), release: () => log.push("released") }
+    const pool = { ...handle("pool"), reserve: async () => conn, close: async () => {} }
+    const backend = Object.assign(Object.create(SqlBackend.prototype), {
+      tx: new AsyncLocalStorage(),
+      ready: Promise.resolve(pool),
+      mysql: false,
+      savepoints: 0,
+      upsertVar: "INSERT vars",
+      upsertKv: "INSERT kv",
+    }) as SqlBackend
+    return { log, backend }
+  }
+
+  const sqlDB = async () => {
+    const { log, backend } = fakeSql()
+    const db = new DefeatDB({ backend })
+    opened.push(db)
+    await db.sweep()
+    log.length = 0
+    const events: string[] = []
+    db.listeners.add((e, d) => events.push(`${e}:${d.name}`))
+    return { db, log, events }
+  }
+
+  test("SQL: a write in flight when its transaction rolls back is refused and fires no event", async () => {
+    const { db, log, events } = await sqlDB()
+    let late: unknown
+    await fails(() =>
+      db.transaction(async () => {
+        late = Promise.resolve(db.set("global", "x", "", 1)).catch((e) => e)
+        throw new Error("boom")
+      }),
+    ).toThrow("boom")
+    expect(String(await late)).toContain("rolled back")
+    await new Promise((r) => setTimeout(r, 10))
+    expect(log.filter((l) => l.startsWith("pool:"))).toEqual([])
+    expect(log.slice(log.indexOf("conn: ROLLBACK"))).toEqual(["conn: ROLLBACK", "released"])
+    expect(events).toEqual([])
+  })
+
+  test("SQL: concurrent nested transactions on one connection take turns with their savepoints", async () => {
+    const { db, log } = await sqlDB()
+    await db.transaction(() =>
+      Promise.all([db.bulkSet("custom", "a", [["1", 1]]), db.bulkSet("custom", "b", [["2", 2]])]),
+    )
+    expect(log.filter((l) => l.includes("SAVEPOINT"))).toEqual([
+      "conn: SAVEPOINT s1",
+      "conn: RELEASE SAVEPOINT",
+      "conn: SAVEPOINT s2",
+      "conn: RELEASE SAVEPOINT",
+    ])
+  })
+
+  test("numbers stored as REAL (node:sqlite) match a value filter", () => {
+    const db = new DefeatDB({ path: ":memory:" })
+    opened.push(db)
+    const driver = (db.backend as SqliteBackend).driver
+    driver.exec("INSERT INTO vars VALUES ('custom', 'n', '', 'a', CAST(5 AS REAL), 0, 0)")
+    db.set("custom", "n", "b", 5.5)
+    expect((db.find({ value: "5" }) as unknown as unknown[]).length).toBe(1)
+    expect((db.find({ value: "5.5" }) as unknown as unknown[]).length).toBe(1)
+    expect(db.deleteWhere({ value: "5" })).toBe(1)
+  })
+
+  test("under sandbox, a change made by the bot's own code runs as its guild, or not at all", async () => {
+    const ext = defeatDB({ path: ":memory:" })
+    opened.push(ext.db)
+    const seen: (Tenant | undefined)[] = []
+    const client = new DefeatClient({
+      token: "t",
+      extensions: [ext],
+      sandbox: true,
+      commands: [{ type: "variableCreate", code: "$who" }],
+      functions: [defineFunction({ name: "$who", run: () => void seen.push(currentTenant()) })],
+    })
+    await ext.setup?.(client)
+    await ext.db.set("global", "motd", "", "hi")
+    await ext.db.set("member", "lvl", "u1", 1, "g1")
+    await new Promise((r) => setTimeout(r, 10))
+    expect(seen).toEqual([{ guild: "g1" }])
+    client.destroy()
+  })
+
+  test("bigints survive export and import, older backups import as they are", async () => {
+    const db = new DefeatDB({ path: ":memory:" })
+    opened.push(db)
+    db.set("custom", "big", "1", 12345678901234567890n)
+    db.kvSet("k", 2n ** 70n)
+    const json = JSON.stringify(db.export())
+    db.wipe()
+    db.import(JSON.parse(json))
+    expect(db.get("custom", "big", "1")).toBe(12345678901234567890n)
+    expect(db.kvGet("k")).toBe(2n ** 70n)
+    db.import({
+      version: 1,
+      vars: [{ type: "custom", name: "s", id: "1", guildId: "", value: "7", expires: 0 }],
+      kv: [],
+    })
+    expect(db.get("custom", "s", "1")).toBe("7")
+  })
+
+  test("a sandbox tenant's key-value keys are always prefixed", () => {
+    const db = new DefeatDB({ path: ":memory:" })
+    opened.push(db)
+    withTenant({ guild: "g1" }, () => {
+      db.kvSet("x", 1)
+      db.kvSet("tenant:g1:x", 2)
+      expect(db.kvGet("x")).toBe(1)
+      expect(db.kvList("")).toEqual([
+        ["tenant:g1:x", 2],
+        ["x", 1],
+      ])
+    })
+    expect(db.kvGet("tenant:g1:x", false)).toBe(1)
+    expect(db.kvGet("tenant:g1:tenant:g1:x", false)).toBe(2)
+  })
+
+  test("huge leaderboard limits and offsets do not throw", () => {
+    const db = new DefeatDB({ path: ":memory:" })
+    opened.push(db)
+    db.set("user", "c", "a", 1)
+    expect(db.leaderboard("user", "c", { limit: 1e21 })).toEqual([{ id: "a", value: 1, position: 1 }])
+    expect(db.leaderboard("user", "c", { limit: 2 ** 63, offset: 2 ** 63 })).toEqual([])
+  })
+
+  test("deleting an expired value that was not swept yet deletes nothing and fires no event", async () => {
+    const db = new DefeatDB({ path: ":memory:" })
+    opened.push(db)
+    const events: string[] = []
+    db.listeners.add((e) => events.push(e))
+    db.set("global", "x", "", 1, "", 1)
+    events.length = 0
+    await new Promise((r) => setTimeout(r, 5))
+    expect(db.delete("global", "x")).toBe(false)
+    expect(events).toEqual([])
+  })
+
+  test("fractional TTLs store whole-millisecond expiry times", () => {
+    const db = new DefeatDB({ path: ":memory:" })
+    opened.push(db)
+    const backend = db.backend as SqliteBackend
+    db.set("global", "a", "", 1, "", 1000.4)
+    db.set("global", "b", "", 1)
+    db.expire("global", "b", "", 1000.6)
+    db.kvSet("k", 1, 1000.5)
+    db.import({
+      version: 1,
+      vars: [{ type: "global", name: "c", id: "", guildId: "", value: 1, expires: 9e12 + 0.5 }],
+      kv: [],
+    })
+    for (const name of ["a", "b", "c"])
+      expect(Number.isInteger(backend.row(["global", name, "", ""], 0)?.expires)).toBe(true)
+    expect(Number.isInteger(backend.kvGet("k", 0)?.expires)).toBe(true)
   })
 })

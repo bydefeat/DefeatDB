@@ -53,10 +53,11 @@ export type DBRecord = { type: VarType; name: string; id: string; guildId: strin
 export type Change = Omit<DBRecord, "expires">
 /** tenant: the sandbox tenant whose code made the change, so handlers of the event run as that tenant. */
 export type Listener = (event: DBEvent, data: Change, old?: Change, tenant?: Tenant) => void
+/** bigint: the value is a bigint written as a string, since JSON has none (backups without it import as before) */
 export type Backup = {
   version: 1
-  vars: DBRecord[]
-  kv: { key: string; value: Value; expires: number }[]
+  vars: (DBRecord & { bigint?: true })[]
+  kv: { key: string; value: Value; expires: number; bigint?: true }[]
 }
 export type Filter = Partial<{ type: VarType; name: string; id: string; guildId: string; value: string }>
 
@@ -113,7 +114,14 @@ const coerce = (type: ValueType, name: string, v: Value): Value => {
 /** Partition of rows that belong to no guild (user, global, custom...) for one sandbox tenant. */
 const TENANT_PART = "@tenant:"
 const VAR_KEY = /^var:(user|guild|global):([^:]*):([\s\S]*)$/
-const whole = (n: number) => Math.max(0, Math.trunc(n) || 0)
+const whole = (n: number) => Math.min(Number.MAX_SAFE_INTEGER, Math.max(0, Math.trunc(n) || 0))
+/** When a TTL from now runs out, in whole ms (PostgreSQL and MySQL store it as BIGINT), 0 for none. */
+const expiry = (ttl: number, now = Date.now()) => (ttl > 0 ? Math.round(now + ttl) : 0)
+/** A value as a backup holds it: bigints as tagged strings, so they survive JSON. */
+const backupValue = (v: Value): { value: Value; bigint?: true } =>
+  typeof v === "bigint" ? { value: String(v), bigint: true } : { value: v }
+const restored = (r: { value: Value; bigint?: unknown }): Value =>
+  r.bigint === true && typeof r.value === "string" ? BigInt(r.value) : r.value
 
 const attempt = <T, U>(
   f: () => MaybePromise<T>,
@@ -203,6 +211,8 @@ export class DefeatDB {
 
   private emit(event: DBEvent, data: Change, old?: Change): void {
     const tx = this.queue.getStore()
+    // the write belongs to a transaction that rolled back: it did not happen, so neither did its event
+    if (abortedChain(tx)) return
     const tenant = currentTenant()
     const shown = (c: Change): Change => ({ ...c, guildId: c.guildId.startsWith(TENANT_PART) ? "" : c.guildId })
     if (tx && !outermost(tx).done) tx.pending.push([event, shown(data), old && shown(old), tenant])
@@ -227,8 +237,9 @@ export class DefeatDB {
   private kvKey(key: string): [string, number] {
     const tenant = currentTenant()
     if (!tenant) return [key, 0]
+    // always prefixed, like the client's tenant store: a key that looks prefixed already is still the tenant's own
     const prefix = `tenant:${tenant.guild ?? "dm"}:`
-    return key.startsWith(prefix) ? [key, 0] : [prefix + key, prefix.length]
+    return [prefix + key, prefix.length]
   }
 
   /** Refuses database-wide operations inside a sandboxed run. */
@@ -311,23 +322,25 @@ export class DefeatDB {
     const spec = this.variables.get(name)
     const v = spec ? coerce(spec.type, name, value) : value
     const [stored, kind] = encode(v)
-    return then(this.old(type, name, id, guild), (old) =>
-      then(
-        this.backend.put({ type, name, guild, id, value: stored, kind, expires: ttl > 0 ? Date.now() + ttl : 0 }),
-        () => this.changed(type, name, id, guild, v, old),
-      ),
-    )
+    return then(this.old(type, name, id, guild), (old) => {
+      // the transaction may have rolled back while the old value was read
+      this.writable()
+      return then(this.backend.put({ type, name, guild, id, value: stored, kind, expires: expiry(ttl) }), () =>
+        this.changed(type, name, id, guild, v, old),
+      )
+    })
   }
 
   delete(type: VarType, name: string, id = "", guild = ""): MaybePromise<boolean> {
     this.writable()
     guild = this.part(guild)
-    return then(this.old(type, name, id, guild), (old) =>
-      then(this.backend.remove([type, name, guild, id]), (gone) => {
+    return then(this.old(type, name, id, guild), (old) => {
+      this.writable()
+      return then(this.backend.remove([type, name, guild, id], Date.now()), (gone) => {
         if (old) this.emit("variableDelete", { type, name, id, guildId: guild, value: decode(old.value, old.kind) })
         return gone
-      }),
-    )
+      })
+    })
   }
 
   increment(type: VarType, name: string, id = "", amount = 1, guild = ""): MaybePromise<number> {
@@ -339,20 +352,21 @@ export class DefeatDB {
       throw new DefeatError(`Variable "${name}" is ${spec.type}, it cannot be incremented`)
     const base = this.defaultOf(name)
     const initial = (typeof base === "number" ? base : 0) + amount
-    return then(this.old(type, name, id, guild), (old) =>
-      then(this.backend.increment([type, name, guild, id], initial, amount, Date.now()), (n) => {
+    return then(this.old(type, name, id, guild), (old) => {
+      this.writable()
+      return then(this.backend.increment([type, name, guild, id], initial, amount, Date.now()), (n) => {
         if (n === undefined) throw new DefeatError(`Variable "${name}" does not hold a number`)
         this.changed(type, name, id, guild, n, old)
         return n
-      }),
-    )
+      })
+    })
   }
 
   expire(type: VarType, name: string, id = "", ttl = 0, guild = ""): MaybePromise<boolean> {
     this.writable()
     guild = this.part(guild)
     const now = Date.now()
-    return this.backend.expire([type, name, guild, id], ttl > 0 ? now + ttl : 0, now)
+    return this.backend.expire([type, name, guild, id], expiry(ttl, now), now)
   }
 
   ttl(type: VarType, name: string, id = "", guild = ""): MaybePromise<number> {
@@ -470,7 +484,7 @@ export class DefeatDB {
     this.writable()
     if (scoped) [key] = this.kvKey(key)
     const [stored, kind] = encode(value)
-    return this.backend.kvPut({ key, value: stored, kind, expires: ttl > 0 ? Date.now() + ttl : 0 })
+    return this.backend.kvPut({ key, value: stored, kind, expires: expiry(ttl) })
   }
 
   kvDelete(key: string, scoped = true): MaybePromise<boolean> {
@@ -511,8 +525,8 @@ export class DefeatDB {
     return then(this.find(), (vars) =>
       then(this.backend.kvList("", Date.now()), (kv) => ({
         version: 1 as const,
-        vars,
-        kv: kv.map((r) => ({ key: r.key, value: decode(r.value, r.kind), expires: r.expires })),
+        vars: vars.map((r) => ({ ...r, ...backupValue(r.value) })),
+        kv: kv.map((r) => ({ key: r.key, ...backupValue(decode(r.value, r.kind)), expires: r.expires })),
       })),
     )
   }
@@ -536,7 +550,7 @@ export class DefeatDB {
               r.value === undefined
             )
               throw new DefeatError(`Invalid backup record ${JSON.stringify(r)}`)
-            const [value, kind] = encode(r.value)
+            const [value, kind] = encode(restored(r))
             return this.backend.put({
               type: r.type,
               name: r.name,
@@ -544,7 +558,7 @@ export class DefeatDB {
               id: r.id,
               value,
               kind,
-              expires: Number(r.expires) || 0,
+              expires: Math.round(Number(r.expires) || 0),
             })
           }),
           () =>
@@ -552,8 +566,8 @@ export class DefeatDB {
               seq(backup.kv, (r) => {
                 if (!isObject(r) || !str(r.key) || r.value === undefined)
                   throw new DefeatError(`Invalid backup entry ${JSON.stringify(r)}`)
-                const [value, kind] = encode(r.value)
-                return this.backend.kvPut({ key: r.key, value, kind, expires: Number(r.expires) || 0 })
+                const [value, kind] = encode(restored(r))
+                return this.backend.kvPut({ key: r.key, value, kind, expires: Math.round(Number(r.expires) || 0) })
               }),
               () => backup.vars.length + backup.kv.length,
             ),
@@ -1022,8 +1036,15 @@ export function defeatDB(options: DefeatDBOptions = {}): Extension & { db: Defea
       store: db.store,
       setup(client: DefeatClient) {
         // handlers of a change run as the sandbox tenant whose code made it, not as whatever guild the
-        // change's fields suggest
-        db.listeners.add((event, data, old, tenant) => client.emit(event, { event: data, old, tenant }))
+        // change's fields suggest. A change made by the bot's own code (no tenant) runs as the guild it
+        // belongs to; one of no guild belongs to no tenant, so no sandboxed handler may see it.
+        db.listeners.add((event, data, old, tenant) => {
+          if (client.options.sandbox && !tenant) {
+            if (!data.guildId) return
+            tenant = { guild: data.guildId }
+          }
+          client.emit(event, { event: data, old, tenant })
+        })
       },
     }),
   }

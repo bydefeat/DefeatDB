@@ -32,7 +32,8 @@ export type KvRow = { key: string; value: unknown; kind: number; expires: number
 export interface Backend {
   row(key: Key, now: number): MaybePromise<Row | undefined>
   put(row: Row): MaybePromise<void>
-  remove(key: Key): MaybePromise<boolean>
+  /** removes a live row only: an expired one is already gone as far as callers can tell */
+  remove(key: Key, now: number): MaybePromise<boolean>
   increment(key: Key, initial: number, amount: number, now: number): MaybePromise<number | undefined>
   expire(key: Key, expires: number, now: number): MaybePromise<boolean>
   leaderboard(
@@ -87,6 +88,9 @@ const where = (f: Filter, now: number, valueText: string, fold = false): [string
 }
 
 const NUMERIC = "typeof(value) IN ('integer','real')"
+/** value as text, a whole REAL as an integer: node:sqlite stores every JS number as REAL (5 → 5.0) */
+const SQLITE_TEXT =
+  "CASE WHEN typeof(value) = 'real' AND value = CAST(value AS INTEGER) THEN CAST(CAST(value AS INTEGER) AS TEXT) ELSE CAST(value AS TEXT) END"
 const UPSERT_VAR =
   "INSERT INTO vars (type, name, guild, id, value, kind, expires) VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT DO UPDATE SET value = excluded.value, kind = excluded.kind, expires = excluded.expires"
 const UPSERT_KV =
@@ -132,8 +136,8 @@ export class SqliteBackend implements Backend {
     this.sql(UPSERT_VAR).run(r.type, r.name, r.guild, r.id, r.value, r.kind, r.expires)
   }
 
-  remove(key: Key): boolean {
-    return Number(this.sql(`DELETE FROM vars WHERE ${KEY}`).run(...key).changes) > 0
+  remove(key: Key, now: number): boolean {
+    return Number(this.sql(`DELETE FROM vars WHERE ${KEY} AND ${LIVE}`).run(...key, now).changes) > 0
   }
 
   increment(key: Key, initial: number, amount: number, now: number): number | undefined {
@@ -179,12 +183,12 @@ export class SqliteBackend implements Backend {
   }
 
   find(filter: Filter, now: number): Row[] {
-    const [cond, params] = where(filter, now, "CAST(value AS TEXT)")
+    const [cond, params] = where(filter, now, SQLITE_TEXT)
     return this.sql(`SELECT * FROM vars WHERE ${cond} ORDER BY type, name, guild, id`).all(...params) as Row[]
   }
 
   deleteWhere(filter: Filter, now: number): number {
-    const [cond, params] = where(filter, now, "CAST(value AS TEXT)")
+    const [cond, params] = where(filter, now, SQLITE_TEXT)
     return Number(this.sql(`DELETE FROM vars WHERE ${cond}`).run(...params).changes)
   }
 
@@ -348,15 +352,29 @@ const fromSql = <T extends { value: unknown; kind: number; expires: number }>(r:
 
 /**
  * A transaction's connection or session as code inside it sees it. Code the transaction started can outlive
- * it ($async, timers): once open is false that code uses the pool again instead of a connection that may
- * already serve someone else.
+ * it ($async, timers): once it committed that code writes where the enclosing code does (the pool, or the
+ * outer transaction of a savepoint) instead of a connection that may already serve someone else; once it
+ * rolled back that code is refused, so its writes never land outside the transaction.
  */
 interface Held<T> {
   handle: T
-  open: boolean
+  state: "open" | "committed" | "rolledBack"
+  /** the transaction a savepoint is nested in */
+  parent?: Held<T>
+  /** nested transactions on this one run one at a time: savepoints on one connection must not interleave */
+  lock?: Promise<unknown>
 }
 
-const current = <T>(h: Held<T> | undefined): T | undefined => (h?.open ? h.handle : undefined)
+const current = <T>(h: Held<T> | undefined): T | undefined => {
+  if (!h) return undefined
+  if (h.state === "open") return h.handle
+  if (h.state === "rolledBack")
+    throw new DefeatError("This write belongs to a transaction that was rolled back, so it was not made")
+  return current(h.parent)
+}
+
+/** The open transaction or savepoint current() found the handle of. */
+const holder = <T>(h: Held<T>): Held<T> => (h.state === "open" || !h.parent ? h : holder(h.parent))
 
 export class SqlBackend implements Backend {
   private readonly tx = new AsyncLocalStorage<Held<Conn>>()
@@ -400,8 +418,8 @@ export class SqlBackend implements Backend {
     await this.q(this.upsertVar, [r.type, r.name, r.guild, r.id, ...split(r.value), r.kind, r.expires])
   }
 
-  async remove(key: Key): Promise<boolean> {
-    return (await this.q(`DELETE FROM vars WHERE ${KEY}`, key)).count > 0
+  async remove(key: Key, now: number): Promise<boolean> {
+    return (await this.q(`DELETE FROM vars WHERE ${KEY} AND ${LIVE}`, [...key, now])).count > 0
   }
 
   async increment(key: Key, initial: number, amount: number, now: number): Promise<number | undefined> {
@@ -508,33 +526,45 @@ export class SqlBackend implements Backend {
 
   async transaction<T>(fn: () => MaybePromise<T>): Promise<T> {
     const pool = await this.ready
-    const open = current(this.tx.getStore())
-    if (open) {
-      const name = `s${++this.savepoints}`
-      await open.query(`SAVEPOINT ${name}`)
-      try {
-        const result = await fn()
-        await open.query(`RELEASE SAVEPOINT ${name}`)
-        return result
-      } catch (e) {
-        await open.query(`ROLLBACK TO SAVEPOINT ${name}`)
-        throw e
+    const outer = this.tx.getStore()
+    if (outer && current(outer)) {
+      // the transaction (or savepoint) code here writes into: concurrent nested ones queue on it
+      const parent = holder(outer)
+      const run = async (): Promise<T> => {
+        // after waiting its turn: the transaction may be over by now, its connection no longer ours
+        const conn = current(parent)
+        if (!conn) return this.transaction(fn)
+        const name = `s${++this.savepoints}`
+        await conn.query(`SAVEPOINT ${name}`)
+        const held: Held<Conn> = { handle: conn, state: "open", parent }
+        try {
+          const result = await this.tx.run(held, fn)
+          held.state = "committed"
+          await conn.query(`RELEASE SAVEPOINT ${name}`)
+          return result
+        } catch (e) {
+          held.state = "rolledBack"
+          await conn.query(`ROLLBACK TO SAVEPOINT ${name}`)
+          throw e
+        }
       }
+      const result = parent.lock ? parent.lock.then(run, run) : run()
+      parent.lock = result.catch(() => {})
+      return result
     }
     const conn = await pool.reserve()
-    const held = { handle: conn, open: true }
+    const held: Held<Conn> = { handle: conn, state: "open" }
     try {
       await conn.query("START TRANSACTION")
       const result = await this.tx.run(held, fn)
-      held.open = false
+      held.state = "committed"
       await conn.query("COMMIT")
       return result
     } catch (e) {
-      held.open = false
+      held.state = "rolledBack"
       await conn.query("ROLLBACK").catch(() => {})
       throw e
     } finally {
-      held.open = false
       conn.release()
     }
   }
@@ -610,9 +640,9 @@ export class MongoBackend implements Backend {
     )
   }
 
-  async remove(key: Key): Promise<boolean> {
+  async remove(key: Key, now: number): Promise<boolean> {
     const { vars } = await this.ready
-    return (await vars.deleteOne(match(key), this.session)).deletedCount > 0
+    return (await vars.deleteOne({ ...match(key), ...live(now) }, this.session)).deletedCount > 0
   }
 
   async increment(key: Key, initial: number, amount: number, now: number): Promise<number | undefined> {
@@ -732,19 +762,18 @@ export class MongoBackend implements Backend {
     // MongoDB has no savepoints: a nested transaction is part of the outer one
     if (!this.transactions || current(this.tx.getStore())) return fn()
     const session = client.startSession()
-    const held = { handle: session, open: true }
+    const held: Held<ClientSession> = { handle: session, state: "open" }
     try {
       session.startTransaction()
       const result = await this.tx.run(held, fn)
-      held.open = false
+      held.state = "committed"
       await session.commitTransaction()
       return result
     } catch (e) {
-      held.open = false
+      held.state = "rolledBack"
       await session.abortTransaction().catch(() => {})
       throw e
     } finally {
-      held.open = false
       await session.endSession()
     }
   }
