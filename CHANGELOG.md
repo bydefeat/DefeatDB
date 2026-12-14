@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.0.1
+
+- License: GNU LGPL 3.0 or later (was LGPL 2.1). `LICENSE` holds the LGPL 3.0 and `COPYING` the GPL 3.0 it builds on.
+
 ## 1.0.0
 
 First stable release. Needs `@bydefeat/defeatscript` 1.x (a peer dependency).

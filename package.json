@@ -1,16 +1,17 @@
 {
   "name": "@bydefeat/defeat.db",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "description": "Official database extension for DefeatScript: SQLite, PostgreSQL, MySQL and MongoDB, typed values, atomic ops, leaderboards.",
   "type": "module",
-  "license": "SEE LICENSE IN LICENSE",
+  "license": "LGPL-3.0-or-later",
   "repository": {
     "type": "git",
     "url": "git+https://github.com/bydefeat/DefeatDB.git"
   },
   "sideEffects": false,
   "files": [
-    "dist"
+    "dist",
+    "COPYING"
   ],
   "exports": {
     ".": {
