@@ -3,6 +3,7 @@
 The official database extension for [DefeatScript](https://github.com/bydefeat/DefeatScript).
 
 - Native SQLite: `bun:sqlite` on Bun, `node:sqlite` on Node 22.13+ and Deno 2. No ORM, no extra dependencies.
+- PostgreSQL, MySQL and MongoDB with the same functions, chosen by a URL.
 - Typed values: numbers stay numbers, `"007"` stays a string, objects and arrays are stored as JSON, bigints survive.
 - Declared variables with types and defaults, validated when `defeatDB()` is called.
 - Atomic `$incrementVar` (one SQL statement, safe across processes), TTL/expiry, transactions, bulk writes.
@@ -44,7 +45,7 @@ const client = new DefeatClient({
 await client.login()
 ```
 
-`db.db` is the JavaScript API (`get`, `set`, `increment`, `expire`, `leaderboard`, `rank`, `find`, `bulkSet`, `transaction`, `export`, `import`, ...).
+`db.db` is the JavaScript API (`get`, `set`, `increment`, `expire`, `leaderboard`, `rank`, `find`, `bulkSet`, `transaction`, `export`, `import`, ...). On SQLite every method returns its result directly; on the other databases it returns a Promise. `await` works for both.
 
 ### Options
 
@@ -52,6 +53,8 @@ await client.login()
 | --- | --- |
 | `path` | SQLite file, default `defeatdb.sqlite`. `:memory:` works. |
 | `database` | Any synchronous driver with `exec(sql)`, `prepare(sql) → { get, all, run }` and `close()` (the `bun:sqlite` / `node:sqlite` shape). |
+| `url` | `postgres://`, `mysql://` or `mongodb://` connection string, see below. |
+| `backend` | Your own object implementing the exported `Backend` interface. |
 | `variables` | `name: default` (type inferred: number, bool, otherwise any) or `name: { type, default }`. Types: `number`, `string`, `bool`, `json`, `any`. `default` may be a function. Values written to a declared variable are coerced (`"5"` → `5`) or rejected. |
 
 DefeatDB provides the client's `store` (unless you pass `store` yourself), so anything in core that uses the store, such as `$cooldown` or scheduled tasks, is persisted too. Its variable and cooldown functions replace the core ones with the same names and use the same storage keys.
@@ -124,7 +127,7 @@ Only numeric values are ranked. Ties are ordered by ID.
 | `$getDB` | every record. Aliases `$getDataBase`, `$getRecords` |
 | `$wipeDB` | delete everything. Aliases `$deleteDB`, `$clearDB` |
 | `$dbPing[full?]` | ms for a query. Alias `$dbLatency` |
-| `$dbTransaction[code]` | all writes in `code` commit together or roll back on error; events fire after commit. Code must be synchronous |
+| `$dbTransaction[code]` | all writes in `code` commit together or roll back on error; events fire after commit. Code must be synchronous on SQLite |
 | `$dbExport` `$dbImport[json;clear?]` | JSON backup and restore (import emits no events) |
 
 ## Benchmarks
@@ -143,6 +146,14 @@ Only numeric values are ranked. Ties are ordered by ID.
 
 A rank lookup counts the index entries ahead of the ID, so it costs O(rank) index steps with no table scan and no sort.
 
-## PostgreSQL / MySQL
+## PostgreSQL, MySQL and MongoDB
 
-Not built in: DefeatScript runs synchronously until a Promise appears and SQLite keeps every operation synchronous. Any synchronous driver matching the `database` option shape can be plugged in.
+```ts
+defeatDB({ url: "postgres://user:pass@localhost:5432/bot" })
+defeatDB({ url: "mysql://user:pass@localhost:3306/bot" })
+defeatDB({ url: "mongodb://localhost:27017/bot" })
+```
+
+Tables (`vars`, `kv`) or collections are created on first use. On Bun, PostgreSQL and MySQL use the built-in `Bun.SQL`. On Node and Deno install the driver: `postgres` or `mysql2`. MongoDB always needs `mongodb`. These are optional peer dependencies, loaded only when that URL is used.
+
+SQLite stays synchronous. The other databases are asynchronous, which DefeatScript handles transparently, so `$dbTransaction` code may await there. `$incrementVar` and every write are single atomic upserts on all of them. Transactions use the database's default isolation, so do read-then-write in `$incrementVar` rather than in a transaction. MongoDB transactions need a replica set; on a standalone server the code runs without rollback. MySQL keys are limited to 255 characters for names and IDs.

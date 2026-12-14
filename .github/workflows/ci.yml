@@ -8,6 +8,29 @@ on:
 jobs:
   test:
     runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:18
+        env:
+          POSTGRES_HOST_AUTH_METHOD: trust
+          POSTGRES_DB: defeatdb_test
+        ports: ["5432:5432"]
+        options: --health-cmd "pg_isready -U postgres" --health-interval 5s --health-timeout 5s --health-retries 20
+      mysql:
+        image: mysql:8.4
+        env:
+          MYSQL_ALLOW_EMPTY_PASSWORD: "yes"
+          MYSQL_DATABASE: defeatdb_test
+        ports: ["3306:3306"]
+        options: --health-cmd "mysqladmin ping -h 127.0.0.1" --health-interval 5s --health-timeout 5s --health-retries 30
+      mongo:
+        image: mongo:8
+        ports: ["27017:27017"]
+        options: --health-cmd "mongosh --quiet --eval 'db.runCommand({ ping: 1 })'" --health-interval 5s --health-timeout 5s --health-retries 20
+    env:
+      DEFEATDB_PG_URL: postgres://postgres@127.0.0.1:5432/defeatdb_test
+      DEFEATDB_MYSQL_URL: mysql://root@127.0.0.1:3306/defeatdb_test
+      DEFEATDB_MONGO_URL: mongodb://127.0.0.1:27017/defeatdb_test
     steps:
       - uses: actions/checkout@v4
         with:

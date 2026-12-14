@@ -1,0 +1,743 @@
+import { AsyncLocalStorage } from "node:async_hooks"
+import { DefeatError, type MaybePromise } from "@bydefeat/defeatscript"
+import type { ClientSession, Collection, MongoClient } from "mongodb"
+import type { Filter, VarType } from "./index"
+
+export interface Statement {
+  get(...params: unknown[]): unknown
+  all(...params: unknown[]): unknown[]
+  run(...params: unknown[]): { changes: number | bigint }
+  finalize?(): void
+}
+
+export interface Driver {
+  exec(sql: string): void
+  prepare(sql: string): Statement
+  close(): void
+}
+
+export type Key = [type: VarType, name: string, guild: string, id: string]
+export type Scope = [type: VarType, name: string, guild: string]
+export type Row = {
+  type: VarType
+  name: string
+  guild: string
+  id: string
+  value: unknown
+  kind: number
+  expires: number
+}
+export type KvRow = { key: string; value: unknown; kind: number; expires: number }
+
+export interface Backend {
+  row(key: Key, now: number): MaybePromise<Row | undefined>
+  put(row: Row): MaybePromise<void>
+  remove(key: Key): MaybePromise<boolean>
+  increment(key: Key, initial: number, amount: number, now: number): MaybePromise<number | undefined>
+  expire(key: Key, expires: number, now: number): MaybePromise<boolean>
+  leaderboard(
+    scope: Scope,
+    desc: boolean,
+    limit: number,
+    offset: number,
+    now: number,
+  ): MaybePromise<{ id: string; value: number }[]>
+  rank(scope: Scope, id: string, value: number, desc: boolean, now: number): MaybePromise<number>
+  count(scope: Scope, now: number): MaybePromise<number>
+  find(filter: Filter, now: number): MaybePromise<Row[]>
+  deleteWhere(filter: Filter, now: number): MaybePromise<number>
+  wipe(): MaybePromise<void>
+  kvGet(key: string, now: number): MaybePromise<KvRow | undefined>
+  kvPut(row: KvRow): MaybePromise<void>
+  kvDelete(key: string): MaybePromise<boolean>
+  kvList(prefix: string, now: number): MaybePromise<KvRow[]>
+  sweep(now: number): MaybePromise<void>
+  transaction<T>(fn: () => MaybePromise<T>): MaybePromise<T>
+  close(): MaybePromise<void>
+}
+
+const sqlite = ("Bun" in globalThis ? await import("bun:sqlite") : await import("node:sqlite")) as unknown as {
+  Database?: new (path: string, o: object) => Driver
+  DatabaseSync?: new (path: string) => Driver
+}
+
+export const openSqlite = (path: string): Driver =>
+  sqlite.Database
+    ? new sqlite.Database(path, { create: true, strict: true })
+    : new (sqlite.DatabaseSync as new (path: string) => Driver)(path)
+
+const LIVE = "(expires = 0 OR expires > ?)"
+const KEY = "type = ? AND name = ? AND guild = ? AND id = ?"
+const EXPIRED = "expires != 0 AND expires <= ?"
+
+const where = (f: Filter, now: number, valueText: string, fold = false): [string, unknown[]] => {
+  const like = (col: string) => (fold ? `LOWER(${col}) LIKE LOWER(?)` : `${col} LIKE ?`)
+  const parts = [LIVE]
+  const params: unknown[] = [now]
+  const add = (cond: string, v: unknown) => {
+    parts.push(cond)
+    params.push(v)
+  }
+  if (f.type) add("type = ?", f.type)
+  if (f.name) add(f.name.includes("%") ? like("name") : "name = ?", f.name)
+  if (f.id) add("id = ?", f.id)
+  if (f.guildId) add("guild = ?", f.guildId)
+  if (f.value) add(f.value.includes("%") ? like(valueText) : `${valueText} = ?`, f.value)
+  return [parts.join(" AND "), params]
+}
+
+const NUMERIC = "typeof(value) IN ('integer','real')"
+const UPSERT_VAR =
+  "INSERT INTO vars (type, name, guild, id, value, kind, expires) VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT DO UPDATE SET value = excluded.value, kind = excluded.kind, expires = excluded.expires"
+const UPSERT_KV =
+  "INSERT INTO kv (key, value, kind, expires) VALUES (?, ?, ?, ?) ON CONFLICT DO UPDATE SET value = excluded.value, kind = excluded.kind, expires = excluded.expires"
+
+export class SqliteBackend implements Backend {
+  private readonly statements = new Map<string, Statement>()
+  private depth = 0
+  readonly driver: Driver
+
+  constructor(driver: Driver) {
+    this.driver = driver
+    driver.exec(`
+      PRAGMA busy_timeout = 5000;
+      PRAGMA journal_mode = WAL;
+      PRAGMA synchronous = NORMAL;
+      CREATE TABLE IF NOT EXISTS vars (
+        type TEXT NOT NULL, name TEXT NOT NULL, guild TEXT NOT NULL, id TEXT NOT NULL,
+        value NOT NULL, kind INTEGER NOT NULL, expires INTEGER NOT NULL,
+        PRIMARY KEY (type, name, guild, id)
+      ) WITHOUT ROWID;
+      CREATE INDEX IF NOT EXISTS vars_rank ON vars (type, name, guild, value, id, expires);
+      CREATE TABLE IF NOT EXISTS kv (
+        key TEXT PRIMARY KEY, value NOT NULL, kind INTEGER NOT NULL, expires INTEGER NOT NULL
+      ) WITHOUT ROWID;
+    `)
+  }
+
+  private sql(text: string): Statement {
+    let s = this.statements.get(text)
+    if (!s) {
+      s = this.driver.prepare(text)
+      this.statements.set(text, s)
+    }
+    return s
+  }
+
+  row(key: Key, now: number): Row | undefined {
+    return (this.sql(`SELECT * FROM vars WHERE ${KEY} AND ${LIVE}`).get(...key, now) ?? undefined) as Row | undefined
+  }
+
+  put(r: Row): void {
+    this.sql(UPSERT_VAR).run(r.type, r.name, r.guild, r.id, r.value, r.kind, r.expires)
+  }
+
+  remove(key: Key): boolean {
+    return Number(this.sql(`DELETE FROM vars WHERE ${KEY}`).run(...key).changes) > 0
+  }
+
+  increment(key: Key, initial: number, amount: number, now: number): number | undefined {
+    const r = this.sql(
+      `INSERT INTO vars (type, name, guild, id, value, kind, expires) VALUES (?, ?, ?, ?, ?, 0, 0)
+       ON CONFLICT DO UPDATE SET
+         value = CASE WHEN ${EXPIRED} THEN excluded.value ELSE value + ? END,
+         kind = 0,
+         expires = CASE WHEN ${EXPIRED} THEN 0 ELSE expires END
+       WHERE ${NUMERIC} OR ${EXPIRED}
+       RETURNING value`,
+    ).get(...key, initial, now, amount, now, now) as { value: number } | undefined | null
+    return r?.value
+  }
+
+  expire(key: Key, expires: number, now: number): boolean {
+    return (
+      Number(this.sql(`UPDATE vars SET expires = ? WHERE ${KEY} AND ${LIVE}`).run(expires, ...key, now).changes) > 0
+    )
+  }
+
+  leaderboard(scope: Scope, desc: boolean, limit: number, offset: number, now: number) {
+    const dir = desc ? "DESC" : "ASC"
+    return this.sql(
+      `SELECT id, value FROM vars WHERE type = ? AND name = ? AND guild = ? AND ${NUMERIC} AND ${LIVE} ORDER BY value ${dir}, id ${dir} LIMIT ? OFFSET ?`,
+    ).all(...scope, now, limit, offset) as { id: string; value: number }[]
+  }
+
+  rank(scope: Scope, id: string, value: number, desc: boolean, now: number): number {
+    const cmp = desc ? ">" : "<"
+    const from = `FROM vars WHERE type = ? AND name = ? AND guild = ? AND ${NUMERIC} AND ${LIVE}`
+    const r = this.sql(
+      `SELECT (SELECT COUNT(*) ${from} AND value ${cmp} ? AND value < '') + (SELECT COUNT(*) ${from} AND value = ? AND id ${cmp} ?) AS n`,
+    ).get(...scope, now, value, ...scope, now, value, id) as { n: number }
+    return Number(r.n)
+  }
+
+  count(scope: Scope, now: number): number {
+    const r = this.sql(
+      `SELECT COUNT(*) AS n FROM vars WHERE type = ? AND name = ? AND guild = ? AND ${NUMERIC} AND ${LIVE}`,
+    ).get(...scope, now) as { n: number }
+    return Number(r.n)
+  }
+
+  find(filter: Filter, now: number): Row[] {
+    const [cond, params] = where(filter, now, "CAST(value AS TEXT)")
+    return this.sql(`SELECT * FROM vars WHERE ${cond} ORDER BY type, name, guild, id`).all(...params) as Row[]
+  }
+
+  deleteWhere(filter: Filter, now: number): number {
+    const [cond, params] = where(filter, now, "CAST(value AS TEXT)")
+    return Number(this.sql(`DELETE FROM vars WHERE ${cond}`).run(...params).changes)
+  }
+
+  wipe(): void {
+    this.driver.exec("DELETE FROM vars; DELETE FROM kv")
+  }
+
+  kvGet(key: string, now: number): KvRow | undefined {
+    return (this.sql(`SELECT * FROM kv WHERE key = ? AND ${LIVE}`).get(key, now) ?? undefined) as KvRow | undefined
+  }
+
+  kvPut(r: KvRow): void {
+    this.sql(UPSERT_KV).run(r.key, r.value, r.kind, r.expires)
+  }
+
+  kvDelete(key: string): boolean {
+    return Number(this.sql("DELETE FROM kv WHERE key = ?").run(key).changes) > 0
+  }
+
+  kvList(prefix: string, now: number): KvRow[] {
+    return this.sql(`SELECT * FROM kv WHERE substr(key, 1, length(?)) = ? AND ${LIVE} ORDER BY key`).all(
+      prefix,
+      prefix,
+      now,
+    ) as KvRow[]
+  }
+
+  sweep(now: number): void {
+    this.sql("DELETE FROM vars WHERE expires != 0 AND expires <= ?").run(now)
+    this.sql("DELETE FROM kv WHERE expires != 0 AND expires <= ?").run(now)
+  }
+
+  transaction<T>(fn: () => MaybePromise<T>): T {
+    const outer = this.depth === 0
+    const name = `t${this.depth}`
+    this.driver.exec(outer ? "BEGIN IMMEDIATE" : `SAVEPOINT ${name}`)
+    this.depth++
+    try {
+      const result = fn()
+      if (result instanceof Promise) {
+        result.catch(() => {})
+        throw new DefeatError("Transaction code must be synchronous")
+      }
+      this.driver.exec(outer ? "COMMIT" : `RELEASE ${name}`)
+      return result
+    } catch (e) {
+      try {
+        this.driver.exec(outer ? "ROLLBACK" : `ROLLBACK TO ${name}; RELEASE ${name}`)
+      } catch {}
+      throw e
+    } finally {
+      this.depth--
+    }
+  }
+
+  close(): void {
+    for (const s of this.statements.values()) s.finalize?.()
+    this.statements.clear()
+    this.driver.close()
+  }
+}
+
+const load = async <T>(name: string, f: () => Promise<T>): Promise<T> => {
+  try {
+    return await f()
+  } catch (e) {
+    throw new DefeatError(
+      `@bydefeat/defeatdb needs the "${name}" package for this database: npm install ${name}`,
+      undefined,
+      undefined,
+      {
+        cause: e,
+      },
+    )
+  }
+}
+
+type Query = (sql: string, params?: unknown[]) => Promise<{ rows: Record<string, unknown>[]; count: number }>
+type Conn = { query: Query; release(): void }
+type Pool = { query: Query; reserve(): Promise<Conn>; close(): Promise<unknown> }
+type Unsafe = {
+  unsafe(q: string, p?: unknown[]): Promise<Record<string, unknown>[] & { count: number | null }>
+  reserve(): Promise<Unsafe & { release(): void }>
+}
+
+const unsafePool = (sql: Unsafe, close: () => Promise<unknown>): Pool => {
+  const wrap =
+    (s: Unsafe): Query =>
+    async (q, p = []) => {
+      const r = await s.unsafe(q, p)
+      return { rows: [...r], count: Number(r.count ?? 0) }
+    }
+  return {
+    query: wrap(sql),
+    reserve: async () => {
+      const c = await sql.reserve()
+      return { query: wrap(c), release: () => c.release() }
+    },
+    close,
+  }
+}
+
+type MysqlQueryable = { query(q: string, p: unknown[]): Promise<[unknown, unknown]> }
+
+const connect = async (url: string, mysql: boolean): Promise<Pool> => {
+  if ("Bun" in globalThis) {
+    const sql = new Bun.SQL(url)
+    return unsafePool(sql as unknown as Unsafe, () => sql.close())
+  }
+  if (!mysql) {
+    const pg = await load("postgres", () => import("postgres"))
+    const sql = pg.default(url, { onnotice: () => {} })
+    return unsafePool(sql as unknown as Unsafe, () => sql.end())
+  }
+  const m = await load("mysql2", () => import("mysql2/promise"))
+  const pool = (m.createPool ?? m.default.createPool)(url)
+  const wrap =
+    (s: MysqlQueryable): Query =>
+    async (q, p = []) => {
+      const [r] = await s.query(q, p)
+      return Array.isArray(r)
+        ? { rows: r, count: r.length }
+        : { rows: [], count: (r as { affectedRows: number }).affectedRows }
+    }
+  return {
+    query: wrap(pool as unknown as MysqlQueryable),
+    reserve: async () => {
+      const c = await pool.getConnection()
+      return { query: wrap(c as unknown as MysqlQueryable), release: () => c.release() }
+    },
+    close: () => pool.end(),
+  }
+}
+
+const SCOPE = "type = ? AND name = ? AND guild = ? AND num IS NOT NULL"
+
+const schema = (mysql: boolean): string[] => {
+  const key = (n: number) => `${mysql ? `VARCHAR(${n})` : 'TEXT COLLATE "C"'} NOT NULL`
+  const text = mysql ? "LONGTEXT" : "TEXT"
+  const tail = mysql ? " CHARACTER SET utf8mb4 COLLATE utf8mb4_bin" : ""
+  const rank = "(type, name, guild, num, id)"
+  return [
+    `CREATE TABLE IF NOT EXISTS vars (type ${key(16)}, name ${key(255)}, guild ${key(64)}, id ${key(255)}, value ${text}, num DOUBLE PRECISION, kind INTEGER NOT NULL, expires BIGINT NOT NULL, PRIMARY KEY (type, name, guild, id)${mysql ? `, INDEX vars_rank ${rank}` : ""})${tail}`,
+    ...(mysql ? [] : [`CREATE INDEX IF NOT EXISTS vars_rank ON vars ${rank}`]),
+    `CREATE TABLE IF NOT EXISTS kv (k ${key(512)} PRIMARY KEY, value ${text}, num DOUBLE PRECISION, kind INTEGER NOT NULL, expires BIGINT NOT NULL)${tail}`,
+  ]
+}
+
+const upsert = (mysql: boolean, table: string, cols: string[], keys: string[]): string => {
+  const head = `INSERT INTO ${table} (${cols.join(", ")}) VALUES (${cols.map(() => "?").join(", ")})`
+  const rest = cols.filter((c) => !keys.includes(c))
+  return mysql
+    ? `${head} AS x ON DUPLICATE KEY UPDATE ${rest.map((c) => `${c} = x.${c}`).join(", ")}`
+    : `${head} ON CONFLICT (${keys.join(", ")}) DO UPDATE SET ${rest.map((c) => `${c} = EXCLUDED.${c}`).join(", ")}`
+}
+
+const split = (v: unknown): [unknown, unknown] => (typeof v === "number" ? [null, v] : [v, null])
+
+const fromSql = <T extends { value: unknown; kind: number; expires: number }>(r: Record<string, unknown>): T =>
+  ({ ...r, value: r.num ?? r.value, kind: Number(r.kind), expires: Number(r.expires) }) as unknown as T
+
+export class SqlBackend implements Backend {
+  private readonly tx = new AsyncLocalStorage<Conn>()
+  private readonly ready: Promise<Pool>
+  private readonly upsertVar: string
+  private readonly upsertKv: string
+  private readonly text: string
+  private savepoints = 0
+
+  private readonly mysql: boolean
+
+  constructor(url: string, mysql: boolean) {
+    this.mysql = mysql
+    this.upsertVar = upsert(
+      mysql,
+      "vars",
+      ["type", "name", "guild", "id", "value", "num", "kind", "expires"],
+      ["type", "name", "guild", "id"],
+    )
+    this.upsertKv = upsert(mysql, "kv", ["k", "value", "num", "kind", "expires"], ["k"])
+    this.text = `COALESCE(value, CAST(num AS ${mysql ? "CHAR" : "TEXT"}))`
+    this.ready = connect(url, mysql).then(async (pool) => {
+      for (const s of schema(mysql)) await pool.query(s)
+      return pool
+    })
+    this.ready.catch(() => {})
+  }
+
+  private async q(sql: string, params: unknown[] = []) {
+    const pool = await this.ready
+    let i = 0
+    return (this.tx.getStore() ?? pool).query(this.mysql ? sql : sql.replace(/\?/g, () => `$${++i}`), params)
+  }
+
+  async row(key: Key, now: number): Promise<Row | undefined> {
+    const r = (await this.q(`SELECT * FROM vars WHERE ${KEY} AND ${LIVE}`, [...key, now])).rows[0]
+    return r && fromSql<Row>(r)
+  }
+
+  async put(r: Row): Promise<void> {
+    await this.q(this.upsertVar, [r.type, r.name, r.guild, r.id, ...split(r.value), r.kind, r.expires])
+  }
+
+  async remove(key: Key): Promise<boolean> {
+    return (await this.q(`DELETE FROM vars WHERE ${KEY}`, key)).count > 0
+  }
+
+  async increment(key: Key, initial: number, amount: number, now: number): Promise<number | undefined> {
+    const insert =
+      "INSERT INTO vars (type, name, guild, id, value, num, kind, expires) VALUES (?, ?, ?, ?, NULL, ?, 0, 0)"
+    const old = "vars.expires != 0 AND vars.expires <= ?"
+    if (!this.mysql) {
+      const r = await this.q(
+        `${insert} ON CONFLICT (type, name, guild, id) DO UPDATE SET
+           num = CASE WHEN ${old} THEN EXCLUDED.num ELSE vars.num + ? END,
+           value = NULL, kind = 0,
+           expires = CASE WHEN ${old} THEN 0 ELSE vars.expires END
+         WHERE vars.num IS NOT NULL OR (${old})
+         RETURNING num`,
+        [...key, initial, now, amount, now, now],
+      )
+      return r.rows[0]?.num as number | undefined
+    }
+    return this.transaction(async () => {
+      await this.q(
+        `${insert} AS x ON DUPLICATE KEY UPDATE
+           num = IF(${old}, x.num, vars.num + ?),
+           value = IF(${old}, NULL, vars.value),
+           kind = IF(${old}, 0, vars.kind),
+           expires = IF(${old}, 0, vars.expires)`,
+        [...key, initial, now, amount, now, now, now],
+      )
+      return ((await this.q(`SELECT num FROM vars WHERE ${KEY}`, key)).rows[0]?.num ?? undefined) as number | undefined
+    })
+  }
+
+  async expire(key: Key, expires: number, now: number): Promise<boolean> {
+    const changed = (await this.q(`UPDATE vars SET expires = ? WHERE ${KEY} AND ${LIVE}`, [expires, ...key, now])).count
+    return changed > 0 || (this.mysql && (await this.row(key, now)) !== undefined)
+  }
+
+  async leaderboard(scope: Scope, desc: boolean, limit: number, offset: number, now: number) {
+    const dir = desc ? "DESC" : "ASC"
+    const r = await this.q(
+      `SELECT id, num FROM vars WHERE ${SCOPE} AND ${LIVE} ORDER BY num ${dir}, id ${dir} LIMIT ${limit} OFFSET ${offset}`,
+      [...scope, now],
+    )
+    return r.rows.map((x) => ({ id: x.id as string, value: x.num as number }))
+  }
+
+  async rank(scope: Scope, id: string, value: number, desc: boolean, now: number): Promise<number> {
+    const cmp = desc ? ">" : "<"
+    const r = await this.q(
+      `SELECT COUNT(*) AS n FROM vars WHERE ${SCOPE} AND ${LIVE} AND (num ${cmp} ? OR (num = ? AND id ${cmp} ?))`,
+      [...scope, now, value, value, id],
+    )
+    return Number(r.rows[0]?.n)
+  }
+
+  async count(scope: Scope, now: number): Promise<number> {
+    return Number(
+      (await this.q(`SELECT COUNT(*) AS n FROM vars WHERE ${SCOPE} AND ${LIVE}`, [...scope, now])).rows[0]?.n,
+    )
+  }
+
+  async find(filter: Filter, now: number): Promise<Row[]> {
+    const [cond, params] = where(filter, now, this.text, true)
+    return (await this.q(`SELECT * FROM vars WHERE ${cond} ORDER BY type, name, guild, id`, params)).rows.map((r) =>
+      fromSql<Row>(r),
+    )
+  }
+
+  async deleteWhere(filter: Filter, now: number): Promise<number> {
+    const [cond, params] = where(filter, now, this.text, true)
+    return (await this.q(`DELETE FROM vars WHERE ${cond}`, params)).count
+  }
+
+  async wipe(): Promise<void> {
+    await this.q("DELETE FROM vars")
+    await this.q("DELETE FROM kv")
+  }
+
+  async kvGet(key: string, now: number): Promise<KvRow | undefined> {
+    const r = (await this.q(`SELECT * FROM kv WHERE k = ? AND ${LIVE}`, [key, now])).rows[0]
+    return r && fromSql<KvRow>({ ...r, key: r.k })
+  }
+
+  async kvPut(r: KvRow): Promise<void> {
+    await this.q(this.upsertKv, [r.key, ...split(r.value), r.kind, r.expires])
+  }
+
+  async kvDelete(key: string): Promise<boolean> {
+    return (await this.q("DELETE FROM kv WHERE k = ?", [key])).count > 0
+  }
+
+  async kvList(prefix: string, now: number): Promise<KvRow[]> {
+    const [cond, params] = this.mysql
+      ? ["LEFT(k, CHAR_LENGTH(?)) = ?", [prefix, prefix]]
+      : ["starts_with(k, ?)", [prefix]]
+    return (await this.q(`SELECT * FROM kv WHERE ${cond} AND ${LIVE} ORDER BY k`, [...params, now])).rows.map((r) =>
+      fromSql<KvRow>({ ...r, key: r.k }),
+    )
+  }
+
+  async sweep(now: number): Promise<void> {
+    await this.q(`DELETE FROM vars WHERE ${EXPIRED}`, [now])
+    await this.q(`DELETE FROM kv WHERE ${EXPIRED}`, [now])
+  }
+
+  async transaction<T>(fn: () => MaybePromise<T>): Promise<T> {
+    const pool = await this.ready
+    const open = this.tx.getStore()
+    if (open) {
+      const name = `s${++this.savepoints}`
+      await open.query(`SAVEPOINT ${name}`)
+      try {
+        const result = await fn()
+        await open.query(`RELEASE SAVEPOINT ${name}`)
+        return result
+      } catch (e) {
+        await open.query(`ROLLBACK TO SAVEPOINT ${name}`)
+        throw e
+      }
+    }
+    const conn = await pool.reserve()
+    try {
+      await conn.query("START TRANSACTION")
+      const result = await this.tx.run(conn, fn)
+      await conn.query("COMMIT")
+      return result
+    } catch (e) {
+      await conn.query("ROLLBACK").catch(() => {})
+      throw e
+    } finally {
+      conn.release()
+    }
+  }
+
+  async close(): Promise<void> {
+    const pool = await this.ready.catch(() => undefined)
+    await pool?.close()
+  }
+}
+
+type Doc = Row
+type KvDoc = { _id: string; value: unknown; kind: number; expires: number }
+
+const live = (now: number) => ({ $or: [{ expires: 0 }, { expires: { $gt: now } }] })
+const match = ([type, name, guild, id]: Key) => ({ type, name, guild, id })
+const escapeRegex = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")
+const like = (p: string) =>
+  new RegExp(`^${[...p].map((c) => (c === "%" ? ".*" : c === "_" ? "." : escapeRegex(c))).join("")}$`, "is")
+const NUM = { $type: "number" }
+const HIDE = { _id: 0 }
+
+export class MongoBackend implements Backend {
+  transactions = false
+  private readonly tx = new AsyncLocalStorage<ClientSession>()
+  private readonly ready: Promise<{ client: MongoClient; vars: Collection<Doc>; kv: Collection<KvDoc> }>
+
+  constructor(url: string) {
+    this.ready = (async () => {
+      const { MongoClient } = await load("mongodb", () => import("mongodb"))
+      const client = new MongoClient(url)
+      const name = /^mongodb(?:\+srv)?:\/\/[^/]*\/([^?]+)/.exec(url)?.[1]
+      const db = client.db(name ? decodeURIComponent(name) : "defeatdb")
+      const vars = db.collection<Doc>("vars")
+      await vars.createIndex({ type: 1, name: 1, guild: 1, id: 1 }, { unique: true })
+      await vars.createIndex({ type: 1, name: 1, guild: 1, value: 1, id: 1 })
+      const hello = await db.command({ hello: 1 })
+      this.transactions = Boolean(hello.setName || hello.msg === "isdbgrid")
+      return { client, vars, kv: db.collection<KvDoc>("kv") }
+    })()
+    this.ready.catch(() => {})
+  }
+
+  private get session() {
+    return { session: this.tx.getStore() }
+  }
+
+  private query(f: Filter, now: number) {
+    const value = (v: string) =>
+      v.includes("%")
+        ? { $regexMatch: { input: { $toString: "$value" }, regex: like(v) } }
+        : { $eq: [{ $toString: "$value" }, v] }
+    return {
+      ...live(now),
+      ...(f.type && { type: f.type }),
+      ...(f.name && { name: f.name.includes("%") ? like(f.name) : f.name }),
+      ...(f.id && { id: f.id }),
+      ...(f.guildId && { guild: f.guildId }),
+      ...(f.value && { $expr: value(f.value) }),
+    }
+  }
+
+  async row(key: Key, now: number): Promise<Row | undefined> {
+    const { vars } = await this.ready
+    return (await vars.findOne({ ...match(key), ...live(now) }, { projection: HIDE, ...this.session })) ?? undefined
+  }
+
+  async put(r: Row): Promise<void> {
+    const { vars } = await this.ready
+    await vars.updateOne(
+      match([r.type, r.name, r.guild, r.id]),
+      { $set: { value: r.value, kind: r.kind, expires: r.expires } },
+      { upsert: true, ...this.session },
+    )
+  }
+
+  async remove(key: Key): Promise<boolean> {
+    const { vars } = await this.ready
+    return (await vars.deleteOne(match(key), this.session)).deletedCount > 0
+  }
+
+  async increment(key: Key, initial: number, amount: number, now: number): Promise<number | undefined> {
+    const { vars } = await this.ready
+    const expired = { $and: [{ $ne: ["$expires", 0] }, { $lte: ["$expires", now] }] }
+    const doc = await vars.findOneAndUpdate(
+      match(key),
+      [
+        {
+          $set: {
+            value: {
+              $cond: [expired, initial, { $cond: [{ $isNumber: "$value" }, { $add: ["$value", amount] }, "$value"] }],
+            },
+            kind: { $cond: [expired, 0, "$kind"] },
+            expires: { $cond: [expired, 0, "$expires"] },
+          },
+        },
+      ],
+      { upsert: true, returnDocument: "after", projection: HIDE, ...this.session },
+    )
+    return typeof doc?.value === "number" ? doc.value : undefined
+  }
+
+  async expire(key: Key, expires: number, now: number): Promise<boolean> {
+    const { vars } = await this.ready
+    return (await vars.updateOne({ ...match(key), ...live(now) }, { $set: { expires } }, this.session)).matchedCount > 0
+  }
+
+  async leaderboard(scope: Scope, desc: boolean, limit: number, offset: number, now: number) {
+    const { vars } = await this.ready
+    const [type, name, guild] = scope
+    const dir = desc ? -1 : 1
+    const rows = await vars
+      .find(
+        { type, name, guild, value: NUM, ...live(now) },
+        { projection: { _id: 0, id: 1, value: 1 }, ...this.session },
+      )
+      .sort({ value: dir, id: dir })
+      .skip(offset)
+      .limit(limit)
+      .toArray()
+    return rows as { id: string; value: number }[]
+  }
+
+  async rank(scope: Scope, id: string, value: number, desc: boolean, now: number): Promise<number> {
+    const { vars } = await this.ready
+    const [type, name, guild] = scope
+    const op = desc ? "$gt" : "$lt"
+    return vars.countDocuments(
+      { type, name, guild, $and: [live(now), { $or: [{ value: { [op]: value } }, { value, id: { [op]: id } }] }] },
+      this.session,
+    )
+  }
+
+  async count(scope: Scope, now: number): Promise<number> {
+    const { vars } = await this.ready
+    const [type, name, guild] = scope
+    return vars.countDocuments({ type, name, guild, value: NUM, ...live(now) }, this.session)
+  }
+
+  async find(filter: Filter, now: number): Promise<Row[]> {
+    const { vars } = await this.ready
+    return vars
+      .find(this.query(filter, now), { projection: HIDE, ...this.session })
+      .sort({ type: 1, name: 1, guild: 1, id: 1 })
+      .toArray()
+  }
+
+  async deleteWhere(filter: Filter, now: number): Promise<number> {
+    const { vars } = await this.ready
+    return (await vars.deleteMany(this.query(filter, now), this.session)).deletedCount
+  }
+
+  async wipe(): Promise<void> {
+    const { vars, kv } = await this.ready
+    await vars.deleteMany({}, this.session)
+    await kv.deleteMany({}, this.session)
+  }
+
+  async kvGet(key: string, now: number): Promise<KvRow | undefined> {
+    const { kv } = await this.ready
+    const r = await kv.findOne({ _id: key, ...live(now) }, this.session)
+    return r ? { key: r._id, value: r.value, kind: r.kind, expires: r.expires } : undefined
+  }
+
+  async kvPut(r: KvRow): Promise<void> {
+    const { kv } = await this.ready
+    await kv.updateOne(
+      { _id: r.key },
+      { $set: { value: r.value, kind: r.kind, expires: r.expires } },
+      { upsert: true, ...this.session },
+    )
+  }
+
+  async kvDelete(key: string): Promise<boolean> {
+    const { kv } = await this.ready
+    return (await kv.deleteOne({ _id: key }, this.session)).deletedCount > 0
+  }
+
+  async kvList(prefix: string, now: number): Promise<KvRow[]> {
+    const { kv } = await this.ready
+    const rows = await kv
+      .find({ _id: { $regex: `^${escapeRegex(prefix)}` }, ...live(now) }, this.session)
+      .sort({ _id: 1 })
+      .toArray()
+    return rows.map((r) => ({ key: r._id, value: r.value, kind: r.kind, expires: r.expires }))
+  }
+
+  async sweep(now: number): Promise<void> {
+    const { vars, kv } = await this.ready
+    await vars.deleteMany({ expires: { $ne: 0, $lte: now } })
+    await kv.deleteMany({ expires: { $ne: 0, $lte: now } })
+  }
+
+  async transaction<T>(fn: () => MaybePromise<T>): Promise<T> {
+    const { client } = await this.ready
+    if (!this.transactions || this.tx.getStore()) return fn()
+    const session = client.startSession()
+    try {
+      session.startTransaction()
+      const result = await this.tx.run(session, fn)
+      await session.commitTransaction()
+      return result
+    } catch (e) {
+      await session.abortTransaction().catch(() => {})
+      throw e
+    } finally {
+      await session.endSession()
+    }
+  }
+
+  async close(): Promise<void> {
+    const ready = await this.ready.catch(() => undefined)
+    await ready?.client.close()
+  }
+}
+
+export const openUrl = (url: string): Backend => {
+  const scheme = url.slice(0, Math.max(0, url.indexOf("://")))
+  if (scheme === "postgres" || scheme === "postgresql") return new SqlBackend(url, false)
+  if (scheme === "mysql") return new SqlBackend(url, true)
+  if (scheme === "mongodb" || scheme === "mongodb+srv") return new MongoBackend(url)
+  throw new DefeatError(`Unsupported database URL scheme "${scheme}", use postgres://, mysql:// or mongodb://`)
+}

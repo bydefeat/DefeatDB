@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from "node:async_hooks"
 import {
   type Arg,
   arg,
@@ -24,18 +25,20 @@ import {
   type Value,
 } from "@bydefeat/defeatscript"
 
-export interface Statement {
-  get(...params: unknown[]): unknown
-  all(...params: unknown[]): unknown[]
-  run(...params: unknown[]): { changes: number | bigint }
-  finalize?(): void
-}
+import { type Backend, type Driver, openSqlite, openUrl, type Row, SqliteBackend } from "./backends"
 
-export interface Driver {
-  exec(sql: string): void
-  prepare(sql: string): Statement
-  close(): void
-}
+export {
+  type Backend,
+  type Driver,
+  type Key,
+  type KvRow,
+  MongoBackend,
+  type Row,
+  type Scope,
+  SqlBackend,
+  SqliteBackend,
+  type Statement,
+} from "./backends"
 
 export const VAR_TYPES = ["user", "member", "channel", "role", "guild", "message", "global", "custom"] as const
 export type VarType = (typeof VAR_TYPES)[number]
@@ -57,18 +60,10 @@ export type Filter = Partial<{ type: VarType; name: string; id: string; guildId:
 export interface DefeatDBOptions {
   path?: string
   database?: Driver
+  url?: string
+  backend?: Backend
   variables?: { [name: string]: VarSpec | Value }
 }
-
-const sqlite = ("Bun" in globalThis ? await import("bun:sqlite") : await import("node:sqlite")) as unknown as {
-  Database?: new (path: string, o: object) => Driver
-  DatabaseSync?: new (path: string) => Driver
-}
-
-const openSqlite = (path: string): Driver =>
-  sqlite.Database
-    ? new sqlite.Database(path, { create: true, strict: true })
-    : new (sqlite.DatabaseSync as new (path: string) => Driver)(path)
 
 const encode = (v: Value): [unknown, number] => {
   if (typeof v === "number") {
@@ -112,28 +107,40 @@ const coerce = (type: ValueType, name: string, v: Value): Value => {
   }
 }
 
-const NUMERIC = "typeof(value) IN ('integer','real')"
-const LIVE = "(expires = 0 OR expires > ?)"
-const KEY = "type = ? AND name = ? AND guild = ? AND id = ?"
 const VAR_KEY = /^var:(user|guild|global):([^:]*):([\s\S]*)$/
-const UPSERT_VAR =
-  "INSERT INTO vars (type, name, guild, id, value, kind, expires) VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT DO UPDATE SET value = excluded.value, kind = excluded.kind, expires = excluded.expires"
-const UPSERT_KV =
-  "INSERT INTO kv (key, value, kind, expires) VALUES (?, ?, ?, ?) ON CONFLICT DO UPDATE SET value = excluded.value, kind = excluded.kind, expires = excluded.expires"
 const whole = (n: number) => Math.max(0, Math.trunc(n) || 0)
 
-type Row = { type: VarType; name: string; guild: string; id: string; value: unknown; kind: number; expires: number }
+const attempt = <T, U>(
+  f: () => MaybePromise<T>,
+  ok: (v: T) => MaybePromise<U>,
+  fail: (e: unknown) => MaybePromise<U>,
+): MaybePromise<U> => {
+  let r: MaybePromise<T>
+  try {
+    r = f()
+  } catch (e) {
+    return fail(e)
+  }
+  return r instanceof Promise ? r.then(ok, fail) : ok(r)
+}
+
+const seq = <T>(items: readonly T[], f: (item: T) => MaybePromise<unknown>, i = 0): MaybePromise<void> => {
+  for (; i < items.length; i++) {
+    const r = f(items[i] as T)
+    if (r instanceof Promise) return r.then(() => seq(items, f, i + 1))
+  }
+}
+
+type Pending = [DBEvent, Change, Change | undefined]
 
 export class DefeatDB {
-  readonly driver: Driver
+  readonly backend: Backend
   readonly variables = new Map<string, VarSpec>()
   readonly listeners = new Set<Listener>()
-  private readonly statements = new Map<string, Statement>()
+  private readonly queue = new AsyncLocalStorage<Pending[]>()
   private readonly sweeper: ReturnType<typeof setInterval>
-  private depth = 0
-  private pending: [DBEvent, Change, Change | undefined][] = []
 
-  constructor(options: Pick<DefeatDBOptions, "path" | "database" | "variables"> = {}) {
+  constructor(options: DefeatDBOptions = {}) {
     const problems: string[] = []
     for (const [name, raw] of Object.entries(options.variables ?? {})) {
       const spec: VarSpec =
@@ -152,171 +159,128 @@ export class DefeatDB {
       }
     }
     if (problems.length) throw new Error(`@bydefeat/defeatdb: invalid variables:\n${problems.join("\n")}`)
-    this.driver = options.database ?? openSqlite(options.path ?? "defeatdb.sqlite")
-    this.driver.exec(`
-      PRAGMA busy_timeout = 5000;
-      PRAGMA journal_mode = WAL;
-      PRAGMA synchronous = NORMAL;
-      CREATE TABLE IF NOT EXISTS vars (
-        type TEXT NOT NULL, name TEXT NOT NULL, guild TEXT NOT NULL, id TEXT NOT NULL,
-        value NOT NULL, kind INTEGER NOT NULL, expires INTEGER NOT NULL,
-        PRIMARY KEY (type, name, guild, id)
-      ) WITHOUT ROWID;
-      CREATE INDEX IF NOT EXISTS vars_rank ON vars (type, name, guild, value, id, expires);
-      CREATE TABLE IF NOT EXISTS kv (
-        key TEXT PRIMARY KEY, value NOT NULL, kind INTEGER NOT NULL, expires INTEGER NOT NULL
-      ) WITHOUT ROWID;
-    `)
-    this.sweep()
-    this.sweeper = setInterval(() => {
-      try {
-        this.sweep()
-      } catch {}
-    }, 60_000)
+    this.backend =
+      options.backend ??
+      (options.url
+        ? openUrl(options.url)
+        : new SqliteBackend(options.database ?? openSqlite(options.path ?? "defeatdb.sqlite")))
+    const swept = this.sweep()
+    if (swept instanceof Promise) swept.catch(() => {})
+    this.sweeper = setInterval(
+      () =>
+        attempt(
+          () => this.sweep(),
+          () => {},
+          () => {},
+        ),
+      60_000,
+    )
     ;(this.sweeper as { unref?: () => void }).unref?.()
   }
 
-  private sql(text: string): Statement {
-    let s = this.statements.get(text)
-    if (!s) {
-      s = this.driver.prepare(text)
-      this.statements.set(text, s)
-    }
-    return s
-  }
-
-  sweep(): void {
-    const now = Date.now()
-    this.sql("DELETE FROM vars WHERE expires != 0 AND expires <= ?").run(now)
-    this.sql("DELETE FROM kv WHERE expires != 0 AND expires <= ?").run(now)
+  sweep(): MaybePromise<void> {
+    return this.backend.sweep(Date.now())
   }
 
   private emit(event: DBEvent, data: Change, old?: Change): void {
-    if (this.depth) this.pending.push([event, data, old])
+    const queue = this.queue.getStore()
+    if (queue) queue.push([event, data, old])
     else for (const l of this.listeners) l(event, data, old)
   }
 
-  transaction<T>(fn: () => T): T {
-    const outer = this.depth === 0
-    const name = `t${this.depth}`
-    const mark = this.pending.length
-    this.driver.exec(outer ? "BEGIN IMMEDIATE" : `SAVEPOINT ${name}`)
-    this.depth++
-    try {
-      const result = fn()
-      if (result instanceof Promise) {
-        result.catch(() => {})
-        throw new DefeatError("Transaction code must be synchronous")
-      }
-      this.driver.exec(outer ? "COMMIT" : `RELEASE ${name}`)
-      return result
-    } catch (e) {
-      try {
-        this.driver.exec(outer ? "ROLLBACK" : `ROLLBACK TO ${name}; RELEASE ${name}`)
-      } catch {}
-      this.pending.length = mark
-      throw e
-    } finally {
-      if (--this.depth === 0) {
-        const events = this.pending
-        this.pending = []
-        for (const [event, data, old] of events) this.emit(event, data, old)
-      }
-    }
+  transaction<T>(fn: () => MaybePromise<T>): MaybePromise<T> {
+    const outer = this.queue.getStore()
+    const queue = outer ?? []
+    const mark = queue.length
+    return attempt(
+      () => this.queue.run(queue, () => this.backend.transaction(fn)),
+      (result) => {
+        if (!outer) for (const [event, data, old] of queue) this.emit(event, data, old)
+        return result
+      },
+      (e) => {
+        queue.length = mark
+        throw e
+      },
+    )
   }
 
-  private fallback(name: string): Value | null {
+  private defaultOf(name: string): Value | null {
     const spec = this.variables.get(name)
     const d = spec?.default
     if (d === undefined) return null
     return typeof d === "function" ? coerce(spec?.type ?? "any", name, d()) : d
   }
 
-  private row(type: VarType, name: string, id: string, guild: string): Row | undefined {
-    return (this.sql(`SELECT * FROM vars WHERE ${KEY} AND ${LIVE}`).get(type, name, guild, id, Date.now()) ??
-      undefined) as Row | undefined
+  private row(type: VarType, name: string, id: string, guild: string): MaybePromise<Row | undefined> {
+    return this.backend.row([type, name, guild, id], Date.now())
   }
 
-  private change(type: VarType, name: string, id: string, guild: string, value: Value): Change {
-    return { type, name, id, guildId: guild, value }
+  private old(type: VarType, name: string, id: string, guild: string): MaybePromise<Row | undefined> {
+    return this.listeners.size ? this.row(type, name, id, guild) : undefined
   }
 
-  has(type: VarType, name: string, id = "", guild = ""): boolean {
-    return this.row(type, name, id, guild) !== undefined
-  }
-
-  get(type: VarType, name: string, id = "", guild = ""): Value | null {
-    const r = this.row(type, name, id, guild)
-    return r ? decode(r.value, r.kind) : this.fallback(name)
-  }
-
-  set(type: VarType, name: string, id: string, value: Value, guild = "", ttl = 0): void {
-    const spec = this.variables.get(name)
-    const v = spec ? coerce(spec.type, name, value) : value
-    const old = this.listeners.size ? this.row(type, name, id, guild) : undefined
-    const [stored, kind] = encode(v)
-    this.sql(UPSERT_VAR).run(type, name, guild, id, stored, kind, ttl > 0 ? Date.now() + ttl : 0)
+  private changed(type: VarType, name: string, id: string, guild: string, value: Value, old?: Row): void {
     if (!this.listeners.size) return
-    const data = this.change(type, name, id, guild, v)
-    if (old) this.emit("variableUpdate", data, this.change(type, name, id, guild, decode(old.value, old.kind)))
+    const data: Change = { type, name, id, guildId: guild, value }
+    if (old) this.emit("variableUpdate", data, { ...data, value: decode(old.value, old.kind) })
     else this.emit("variableCreate", data)
   }
 
-  delete(type: VarType, name: string, id = "", guild = ""): boolean {
-    const old = this.listeners.size ? this.row(type, name, id, guild) : undefined
-    const gone = Number(this.sql(`DELETE FROM vars WHERE ${KEY}`).run(type, name, guild, id).changes) > 0
-    if (old) this.emit("variableDelete", this.change(type, name, id, guild, decode(old.value, old.kind)))
-    return gone
+  has(type: VarType, name: string, id = "", guild = ""): MaybePromise<boolean> {
+    return then(this.row(type, name, id, guild), (r) => r !== undefined)
   }
 
-  increment(type: VarType, name: string, id = "", amount = 1, guild = ""): number {
+  get(type: VarType, name: string, id = "", guild = "", fallback?: Value): MaybePromise<Value | null> {
+    return then(this.row(type, name, id, guild), (r) =>
+      r ? decode(r.value, r.kind) : fallback !== undefined ? fallback : this.defaultOf(name),
+    )
+  }
+
+  set(type: VarType, name: string, id: string, value: Value, guild = "", ttl = 0): MaybePromise<void> {
+    const spec = this.variables.get(name)
+    const v = spec ? coerce(spec.type, name, value) : value
+    const [stored, kind] = encode(v)
+    return then(this.old(type, name, id, guild), (old) =>
+      then(
+        this.backend.put({ type, name, guild, id, value: stored, kind, expires: ttl > 0 ? Date.now() + ttl : 0 }),
+        () => this.changed(type, name, id, guild, v, old),
+      ),
+    )
+  }
+
+  delete(type: VarType, name: string, id = "", guild = ""): MaybePromise<boolean> {
+    return then(this.old(type, name, id, guild), (old) =>
+      then(this.backend.remove([type, name, guild, id]), (gone) => {
+        if (old) this.emit("variableDelete", { type, name, id, guildId: guild, value: decode(old.value, old.kind) })
+        return gone
+      }),
+    )
+  }
+
+  increment(type: VarType, name: string, id = "", amount = 1, guild = ""): MaybePromise<number> {
     if (!Number.isFinite(amount)) throw new DefeatError(`Cannot increment by ${amount}`)
     const spec = this.variables.get(name)
     if (spec && spec.type !== "number" && spec.type !== "any")
       throw new DefeatError(`Variable "${name}" is ${spec.type}, it cannot be incremented`)
-    const base = this.fallback(name)
-    const old = this.listeners.size ? this.row(type, name, id, guild) : undefined
-    const now = Date.now()
-    const expired = "expires != 0 AND expires <= ?"
-    const r = this.sql(
-      `INSERT INTO vars (type, name, guild, id, value, kind, expires) VALUES (?, ?, ?, ?, ?, 0, 0)
-       ON CONFLICT DO UPDATE SET
-         value = CASE WHEN ${expired} THEN excluded.value ELSE value + ? END,
-         kind = 0,
-         expires = CASE WHEN ${expired} THEN 0 ELSE expires END
-       WHERE ${NUMERIC} OR ${expired}
-       RETURNING value`,
-    ).get(type, name, guild, id, (typeof base === "number" ? base : 0) + amount, now, amount, now, now) as
-      | { value: number }
-      | undefined
-    if (!r) throw new DefeatError(`Variable "${name}" does not hold a number`)
-    if (this.listeners.size) {
-      const data = this.change(type, name, id, guild, r.value)
-      if (old) this.emit("variableUpdate", data, this.change(type, name, id, guild, decode(old.value, old.kind)))
-      else this.emit("variableCreate", data)
-    }
-    return r.value
-  }
-
-  expire(type: VarType, name: string, id = "", ttl = 0, guild = ""): boolean {
-    const now = Date.now()
-    return (
-      Number(
-        this.sql(`UPDATE vars SET expires = ? WHERE ${KEY} AND ${LIVE}`).run(
-          ttl > 0 ? now + ttl : 0,
-          type,
-          name,
-          guild,
-          id,
-          now,
-        ).changes,
-      ) > 0
+    const base = this.defaultOf(name)
+    const initial = (typeof base === "number" ? base : 0) + amount
+    return then(this.old(type, name, id, guild), (old) =>
+      then(this.backend.increment([type, name, guild, id], initial, amount, Date.now()), (n) => {
+        if (n === undefined) throw new DefeatError(`Variable "${name}" does not hold a number`)
+        this.changed(type, name, id, guild, n, old)
+        return n
+      }),
     )
   }
 
-  ttl(type: VarType, name: string, id = "", guild = ""): number {
-    const r = this.row(type, name, id, guild)
-    return r?.expires ? Math.max(0, r.expires - Date.now()) : 0
+  expire(type: VarType, name: string, id = "", ttl = 0, guild = ""): MaybePromise<boolean> {
+    const now = Date.now()
+    return this.backend.expire([type, name, guild, id], ttl > 0 ? now + ttl : 0, now)
+  }
+
+  ttl(type: VarType, name: string, id = "", guild = ""): MaybePromise<number> {
+    return then(this.row(type, name, id, guild), (r) => (r?.expires ? Math.max(0, r.expires - Date.now()) : 0))
   }
 
   leaderboard(
@@ -328,48 +292,25 @@ export class DefeatDB {
       limit = 10,
       offset = 0,
     }: Partial<{ guild: string; order: string; limit: number; offset: number }> = {},
-  ): { id: string; value: number; position: number }[] {
-    const dir = order === "asc" ? "ASC" : "DESC"
+  ): MaybePromise<{ id: string; value: number; position: number }[]> {
     limit = whole(limit)
     offset = whole(offset)
-    const rows = this.sql(
-      `SELECT id, value FROM vars WHERE type = ? AND name = ? AND guild = ? AND ${NUMERIC} AND ${LIVE} ORDER BY value ${dir}, id ${dir} LIMIT ? OFFSET ?`,
-    ).all(type, name, guild, Date.now(), limit, offset) as { id: string; value: number }[]
-    return rows.map((r, i) => ({ ...r, position: offset + i + 1 }))
+    if (!limit) return []
+    return then(this.backend.leaderboard([type, name, guild], order !== "asc", limit, offset, Date.now()), (rows) =>
+      rows.map((r, i) => ({ id: r.id, value: r.value, position: offset + i + 1 })),
+    )
   }
 
-  rank(type: VarType, name: string, id: string, { guild = "", order = "desc" } = {}): number {
-    const mine = this.row(type, name, id, guild)
-    if (typeof mine?.value !== "number") return 0
-    const cmp = order === "asc" ? "<" : ">"
-    const scope = `FROM vars WHERE type = ? AND name = ? AND guild = ? AND ${NUMERIC} AND ${LIVE}`
-    const now = Date.now()
-    const r = this.sql(
-      `SELECT (SELECT COUNT(*) ${scope} AND value ${cmp} ? AND value < '') + (SELECT COUNT(*) ${scope} AND value = ? AND id ${cmp} ?) AS n`,
-    ).get(type, name, guild, now, mine.value, type, name, guild, now, mine.value, id) as { n: number }
-    return Number(r.n) + 1
+  rank(type: VarType, name: string, id: string, { guild = "", order = "desc" } = {}): MaybePromise<number> {
+    return then(this.row(type, name, id, guild), (mine) =>
+      typeof mine?.value !== "number"
+        ? 0
+        : then(this.backend.rank([type, name, guild], id, mine.value, order !== "asc", Date.now()), (n) => n + 1),
+    )
   }
 
-  count(type: VarType, name: string, guild = ""): number {
-    const r = this.sql(
-      `SELECT COUNT(*) AS n FROM vars WHERE type = ? AND name = ? AND guild = ? AND ${NUMERIC} AND ${LIVE}`,
-    ).get(type, name, guild, Date.now()) as { n: number }
-    return Number(r.n)
-  }
-
-  private where(f: Filter): [string, unknown[]] {
-    const parts = [LIVE]
-    const params: unknown[] = [Date.now()]
-    const add = (cond: string, v: unknown) => {
-      parts.push(cond)
-      params.push(v)
-    }
-    if (f.type) add("type = ?", f.type)
-    if (f.name) add(f.name.includes("%") ? "name LIKE ?" : "name = ?", f.name)
-    if (f.id) add("id = ?", f.id)
-    if (f.guildId) add("guild = ?", f.guildId)
-    if (f.value) add(f.value.includes("%") ? "value LIKE ?" : "CAST(value AS TEXT) = ?", f.value)
-    return [parts.join(" AND "), params]
+  count(type: VarType, name: string, guild = ""): MaybePromise<number> {
+    return this.backend.count([type, name, guild], Date.now())
   }
 
   private toRecord = (r: Row): DBRecord => ({
@@ -381,71 +322,71 @@ export class DefeatDB {
     expires: r.expires,
   })
 
-  find(filter: Filter = {}): DBRecord[] {
-    const [cond, params] = this.where(filter)
-    return (this.sql(`SELECT * FROM vars WHERE ${cond} ORDER BY type, name, guild, id`).all(...params) as Row[]).map(
-      this.toRecord,
+  find(filter: Filter = {}): MaybePromise<DBRecord[]> {
+    return then(this.backend.find(filter, Date.now()), (rows) => rows.map(this.toRecord))
+  }
+
+  deleteWhere(filter: Filter = {}): MaybePromise<number> {
+    if (!this.listeners.size) return this.backend.deleteWhere(filter, Date.now())
+    return this.transaction(() =>
+      then(this.find(filter), (records) => {
+        let n = 0
+        return then(
+          seq(records, (r) =>
+            then(this.delete(r.type, r.name, r.id, r.guildId), (gone) => {
+              if (gone) n++
+            }),
+          ),
+          () => n,
+        )
+      }),
     )
   }
 
-  deleteWhere(filter: Filter = {}): number {
-    if (this.listeners.size)
-      return this.transaction(
-        () => this.find(filter).filter((r) => this.delete(r.type, r.name, r.id, r.guildId)).length,
-      )
-    const [cond, params] = this.where(filter)
-    return Number(this.sql(`DELETE FROM vars WHERE ${cond}`).run(...params).changes)
+  bulkSet(type: VarType, name: string, entries: [string, Value][], guild = ""): MaybePromise<number> {
+    return this.transaction(() =>
+      then(
+        seq(entries, ([id, value]) => this.set(type, name, id, value, guild)),
+        () => entries.length,
+      ),
+    )
   }
 
-  bulkSet(type: VarType, name: string, entries: [string, Value][], guild = ""): number {
-    return this.transaction(() => {
-      for (const [id, value] of entries) this.set(type, name, id, value, guild)
-      return entries.length
-    })
+  wipe(): MaybePromise<void> {
+    return this.backend.wipe()
   }
 
-  wipe(): void {
-    this.driver.exec("DELETE FROM vars; DELETE FROM kv")
+  kvGet(key: string): MaybePromise<Value | undefined> {
+    return then(this.backend.kvGet(key, Date.now()), (r) => (r ? decode(r.value, r.kind) : undefined))
   }
 
-  kvGet(key: string): Value | undefined {
-    const r = this.sql(`SELECT value, kind FROM kv WHERE key = ? AND ${LIVE}`).get(key, Date.now()) as
-      | { value: unknown; kind: number }
-      | undefined
-      | null
-    return r ? decode(r.value, r.kind) : undefined
-  }
-
-  kvSet(key: string, value: Value, ttl = 0): void {
+  kvSet(key: string, value: Value, ttl = 0): MaybePromise<void> {
     const [stored, kind] = encode(value)
-    this.sql(UPSERT_KV).run(key, stored, kind, ttl > 0 ? Date.now() + ttl : 0)
+    return this.backend.kvPut({ key, value: stored, kind, expires: ttl > 0 ? Date.now() + ttl : 0 })
   }
 
-  kvDelete(key: string): boolean {
-    return Number(this.sql("DELETE FROM kv WHERE key = ?").run(key).changes) > 0
+  kvDelete(key: string): MaybePromise<boolean> {
+    return this.backend.kvDelete(key)
   }
 
-  kvList(prefix: string): [string, Value][] {
-    return (
-      this.sql(`SELECT key, value, kind FROM kv WHERE substr(key, 1, length(?)) = ? AND ${LIVE} ORDER BY key`).all(
-        prefix,
-        prefix,
-        Date.now(),
-      ) as { key: string; value: unknown; kind: number }[]
-    ).map((r) => [r.key, decode(r.value, r.kind)])
+  kvList(prefix: string): MaybePromise<[string, Value][]> {
+    return then(this.backend.kvList(prefix, Date.now()), (rows) =>
+      rows.map((r): [string, Value] => [r.key, decode(r.value, r.kind)]),
+    )
   }
 
   readonly store: Store = {
     get: (key) => {
       const m = VAR_KEY.exec(key)
       return m
-        ? (this.get(m[1] as VarType, m[3] as string, m[1] === "global" ? "" : m[2]) ?? undefined)
+        ? then(this.get(m[1] as VarType, m[3] as string, m[1] === "global" ? "" : m[2]), (v) => v ?? undefined)
         : this.kvGet(key)
     },
     set: (key, value, ttl) => {
       const m = VAR_KEY.exec(key)
-      if (m) this.set(m[1] as VarType, m[3] as string, m[1] === "global" ? "" : (m[2] as string), value, "", ttl)
-      else this.kvSet(key, value, ttl)
+      return m
+        ? this.set(m[1] as VarType, m[3] as string, m[1] === "global" ? "" : (m[2] as string), value, "", ttl)
+        : this.kvSet(key, value, ttl)
     },
     delete: (key) => {
       const m = VAR_KEY.exec(key)
@@ -454,64 +395,67 @@ export class DefeatDB {
     list: (prefix) => this.kvList(prefix),
   }
 
-  export(): Backup {
-    const now = Date.now()
-    return {
-      version: 1,
-      vars: (this.sql(`SELECT * FROM vars WHERE ${LIVE} ORDER BY type, name, guild, id`).all(now) as Row[]).map(
-        this.toRecord,
-      ),
-      kv: (
-        this.sql(`SELECT key, value, kind, expires FROM kv WHERE ${LIVE} ORDER BY key`).all(now) as {
-          key: string
-          value: unknown
-          kind: number
-          expires: number
-        }[]
-      ).map((r) => ({ key: r.key, value: decode(r.value, r.kind), expires: r.expires })),
-    }
+  export(): MaybePromise<Backup> {
+    return then(this.find(), (vars) =>
+      then(this.backend.kvList("", Date.now()), (kv) => ({
+        version: 1 as const,
+        vars,
+        kv: kv.map((r) => ({ key: r.key, value: decode(r.value, r.kind), expires: r.expires })),
+      })),
+    )
   }
 
-  import(backup: Backup, clear = false): number {
+  import(backup: Backup, clear = false): MaybePromise<number> {
     if (!isObject(backup) || backup.version !== 1 || !Array.isArray(backup.vars) || !Array.isArray(backup.kv))
       throw new DefeatError("Invalid DefeatDB backup")
     const str = (v: unknown) => typeof v === "string"
-    return this.transaction(() => {
-      if (clear) this.wipe()
-      for (const r of backup.vars) {
-        if (
-          !isObject(r) ||
-          !VAR_TYPES.includes(r.type) ||
-          !str(r.name) ||
-          !str(r.id) ||
-          !str(r.guildId) ||
-          r.value === undefined
-        )
-          throw new DefeatError(`Invalid backup record ${JSON.stringify(r)}`)
-        const [stored, kind] = encode(r.value)
-        this.sql(UPSERT_VAR).run(r.type, r.name, r.guildId, r.id, stored, kind, Number(r.expires) || 0)
-      }
-      for (const r of backup.kv) {
-        if (!isObject(r) || !str(r.key) || r.value === undefined)
-          throw new DefeatError(`Invalid backup entry ${JSON.stringify(r)}`)
-        const [stored, kind] = encode(r.value)
-        this.sql(UPSERT_KV).run(r.key, stored, kind, Number(r.expires) || 0)
-      }
-      return backup.vars.length + backup.kv.length
-    })
+    return this.transaction(() =>
+      then(clear ? this.wipe() : undefined, () =>
+        then(
+          seq(backup.vars, (r) => {
+            if (
+              !isObject(r) ||
+              !VAR_TYPES.includes(r.type) ||
+              !str(r.name) ||
+              !str(r.id) ||
+              !str(r.guildId) ||
+              r.value === undefined
+            )
+              throw new DefeatError(`Invalid backup record ${JSON.stringify(r)}`)
+            const [value, kind] = encode(r.value)
+            return this.backend.put({
+              type: r.type,
+              name: r.name,
+              guild: r.guildId,
+              id: r.id,
+              value,
+              kind,
+              expires: Number(r.expires) || 0,
+            })
+          }),
+          () =>
+            then(
+              seq(backup.kv, (r) => {
+                if (!isObject(r) || !str(r.key) || r.value === undefined)
+                  throw new DefeatError(`Invalid backup entry ${JSON.stringify(r)}`)
+                const [value, kind] = encode(r.value)
+                return this.backend.kvPut({ key: r.key, value, kind, expires: Number(r.expires) || 0 })
+              }),
+              () => backup.vars.length + backup.kv.length,
+            ),
+        ),
+      ),
+    )
   }
 
-  ping(): number {
+  ping(): MaybePromise<number> {
     const start = performance.now()
-    this.sql("SELECT 1").get()
-    return performance.now() - start
+    return then(this.backend.kvGet("", Date.now()), () => performance.now() - start)
   }
 
-  close(): void {
+  close(): MaybePromise<void> {
     clearInterval(this.sweeper)
-    for (const s of this.statements.values()) s.finalize?.()
-    this.statements.clear()
-    this.driver.close()
+    return this.backend.close()
   }
 }
 
@@ -583,7 +527,7 @@ export function functions(db: DefeatDB): FunctionDef[] {
         args: [arg.string(), arg.any(), ...extra],
         run: (ctx, name, value, ...rest) => {
           const [id, guild] = at(ctx, `$set${label}Var`, rest)
-          db.set(type, name, id, value, guild)
+          return db.set(type, name, id, value, guild)
         },
       }),
       defineFunction({
@@ -592,7 +536,7 @@ export function functions(db: DefeatDB): FunctionDef[] {
         run: (ctx, name, ...rest) => {
           const fallback = rest.pop() as Value | undefined
           const [id, guild] = at(ctx, `$get${label}Var`, rest)
-          return db.has(type, name, id, guild) || fallback === undefined ? db.get(type, name, id, guild) : fallback
+          return db.get(type, name, id, guild, fallback)
         },
       }),
       defineFunction({
@@ -653,26 +597,31 @@ export function functions(db: DefeatDB): FunctionDef[] {
             ]
             const limit = max && max > 0 ? max : 10
             const offset = ((page && page > 0 ? page : 1) - 1) * limit
-            const rows = db.leaderboard(type, name, { guild: part(ctx, listName, guild), order, limit, offset })
             const out: string[] = []
-            const signal = each(rows.length, (i) => {
-              const r = rows[i] as (typeof rows)[number]
-              const row = { ...r, label: labelOf(ctx, type, r.id) }
-              if (!code) {
-                out.push(`${r.position}. ${row.label} ~ ${r.value}`)
-                return undefined
-              }
-              ctx.scope.set(envValue || "row", row)
-              ctx.scope.set(envPosition || "position", r.position)
-              return then(code(), (res) => {
-                const v = returned(res)
-                if (v instanceof Signal) return v
-                const text = stringify(v)
-                if (text) out.push(text)
-                return undefined
-              })
-            })
-            return then(signal, (s) => s ?? out.join(separator ?? "\n"))
+            return then(
+              db.leaderboard(type, name, { guild: part(ctx, listName, guild), order, limit, offset }),
+              (rows) =>
+                then(
+                  each(rows.length, (i) => {
+                    const r = rows[i] as (typeof rows)[number]
+                    const row = { ...r, label: labelOf(ctx, type, r.id) }
+                    if (!code) {
+                      out.push(`${r.position}. ${row.label} ~ ${r.value}`)
+                      return undefined
+                    }
+                    ctx.scope.set(envValue || "row", row)
+                    ctx.scope.set(envPosition || "position", r.position)
+                    return then(code(), (res) => {
+                      const v = returned(res)
+                      if (v instanceof Signal) return v
+                      const text = stringify(v)
+                      if (text) out.push(text)
+                      return undefined
+                    })
+                  }),
+                  (s) => s ?? out.join(separator ?? "\n"),
+                ),
+            )
           },
         }),
         ...aliases.map((a) => `$${a.toLowerCase()}Leaderboard`),
@@ -684,12 +633,15 @@ export function functions(db: DefeatDB): FunctionDef[] {
           run: (ctx, name, order, position, guild) =>
             position < 1
               ? null
-              : (db.leaderboard(type, name, {
-                  guild: part(ctx, idName as string, guild as string | undefined),
-                  order,
-                  limit: 1,
-                  offset: position - 1,
-                })[0]?.id ?? null),
+              : then(
+                  db.leaderboard(type, name, {
+                    guild: part(ctx, idName as string, guild as string | undefined),
+                    order,
+                    limit: 1,
+                    offset: position - 1,
+                  }),
+                  (rows) => rows[0]?.id ?? null,
+                ),
         }),
         ...idAliases,
       ),
@@ -715,8 +667,10 @@ export function functions(db: DefeatDB): FunctionDef[] {
           run: (ctx, name, ...rest) => {
             const guild = guildArg ? (rest.shift() as string | undefined) : undefined
             const [length, decimals] = rest as [number | undefined, boolean | undefined]
-            const n = db.count(type, name, part(ctx, lengthName as string, guild)) / (length && length > 0 ? length : 1)
-            return decimals ? n : Math.ceil(n)
+            return then(db.count(type, name, part(ctx, lengthName as string, guild)), (count) => {
+              const n = count / (length && length > 0 ? length : 1)
+              return decimals ? n : Math.ceil(n)
+            })
           },
         }),
         ...lengthAliases,
@@ -742,22 +696,22 @@ export function functions(db: DefeatDB): FunctionDef[] {
       const [id, guild] = target(ctx, type, fn, rest[0] as string, rest[1] as string)
       return `cd:${[name, lower, ...(type === "member" ? [guild, id] : [id])].join("_")}`
     }
-    const left = (k: string) => Math.max(0, Number(db.kvGet(k) ?? 0) - Date.now())
+    const left = (k: string) => then(db.kvGet(k), (v) => Math.max(0, Number(v ?? 0) - Date.now()))
     return [
       defineFunction({
         name: `$${lower}Cooldown`,
         args: [arg.string(), arg.string(), arg.lazy().optional(), ...extra],
         run: (ctx, name, time, code, ...rest): Result | Promise<Result> => {
           const k = key(ctx, `$${lower}Cooldown`, name, rest)
-          const remaining = left(k)
-          if (remaining > 0) {
-            if (!code) return new Signal("stop")
-            ctx.scope.set("cooldown", remaining)
-            return then(code(), (r) => (r instanceof Signal ? r : new Signal("return", stringify(r))))
-          }
-          const ms = parseDuration(time)
-          db.kvSet(k, Date.now() + ms, ms)
-          return null
+          return then(left(k), (remaining) => {
+            if (remaining > 0) {
+              if (!code) return new Signal("stop")
+              ctx.scope.set("cooldown", remaining)
+              return then(code(), (r) => (r instanceof Signal ? r : new Signal("return", stringify(r))))
+            }
+            const ms = parseDuration(time)
+            return then(db.kvSet(k, Date.now() + ms, ms), () => null)
+          })
         },
       }),
       defineFunction({
@@ -790,8 +744,7 @@ export function functions(db: DefeatDB): FunctionDef[] {
     defineFunction({
       name: "$getVar",
       args: [arg.string(), arg.string(), arg.any().optional()],
-      run: (_ctx, name, id, fallback) =>
-        db.has("custom", name, id) || fallback === undefined ? db.get("custom", name, id) : fallback,
+      run: (_ctx, name, id, fallback) => db.get("custom", name, id, "", fallback),
     }),
     defineFunction({
       name: "$deleteVar",
@@ -865,10 +818,7 @@ export function functions(db: DefeatDB): FunctionDef[] {
       defineFunction({
         name: "$dbPing",
         args: [arg.bool().optional()],
-        run: (_ctx, full) => {
-          const ms = db.ping()
-          return full ? ms : Number(ms.toFixed(2))
-        },
+        run: (_ctx, full) => then(db.ping(), (ms) => (full ? ms : Number(ms.toFixed(2)))),
       }),
       "$dbLatency",
     ),

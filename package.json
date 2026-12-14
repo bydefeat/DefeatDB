@@ -1,7 +1,7 @@
 {
   "name": "@bydefeat/defeatdb",
   "version": "0.0.0",
-  "description": "Official database extension for DefeatScript: native SQLite, typed values, atomic ops, leaderboards.",
+  "description": "Official database extension for DefeatScript: SQLite, PostgreSQL, MySQL and MongoDB, typed values, atomic ops, leaderboards.",
   "type": "module",
   "license": "SEE LICENSE IN LICENSE",
   "repository": "github:bydefeat/DefeatDB",
@@ -22,16 +22,35 @@
     "test": "bun test",
     "typecheck": "tsc",
     "lint": "biome check .",
-    "build": "rm -rf dist && bun build src/index.ts --outdir dist --target node --format esm --external bun:sqlite --external @bydefeat/defeatscript && tsc -p tsconfig.build.json",
+    "build": "rm -rf dist && bun build src/index.ts --outdir dist --target node --format esm --external bun:sqlite --external @bydefeat/defeatscript --external postgres --external mysql2 --external mysql2/promise --external mongodb && tsc -p tsconfig.build.json",
     "bench": "bun bench/bench.ts",
     "smoke": "node test/smoke.mjs"
   },
   "dependencies": {
     "@bydefeat/defeatscript": "file:../DefeatScript"
   },
+  "peerDependencies": {
+    "mongodb": ">=6",
+    "mysql2": ">=3",
+    "postgres": ">=3"
+  },
+  "peerDependenciesMeta": {
+    "mongodb": {
+      "optional": true
+    },
+    "mysql2": {
+      "optional": true
+    },
+    "postgres": {
+      "optional": true
+    }
+  },
   "devDependencies": {
     "@biomejs/biome": "^2.6.11",
     "@types/bun": "^1.4.5",
+    "mongodb": "^7.10.0",
+    "mysql2": "^3.26.6",
+    "postgres": "^4.3.0",
     "typescript": "^7.0.2"
   }
 }

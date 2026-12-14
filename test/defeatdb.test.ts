@@ -12,13 +12,13 @@ import {
   run,
   type Value,
 } from "@bydefeat/defeatscript"
-import { DefeatDB, type DefeatDBOptions, defeatDB } from "@/index"
+import { DefeatDB, type DefeatDBOptions, defeatDB, MongoBackend, type SqliteBackend } from "@/index"
 
 const MSG = { id: "m1", channel_id: "c1", guild_id: "g1", author: { id: "u1", username: "alice" } }
 const opened: DefeatDB[] = []
 const dirs: string[] = []
-afterEach(() => {
-  for (const db of opened.splice(0)) db.close()
+afterEach(async () => {
+  for (const db of opened.splice(0)) await db.close()
   for (const d of dirs.splice(0)) rmSync(d, { recursive: true, force: true })
 })
 
@@ -28,132 +28,427 @@ const tempPath = () => {
   return join(dir, "test.sqlite")
 }
 
-const setup = async (options: DefeatDBOptions = {}, commands: Command[] = []) => {
-  const seen: Value[][] = []
-  const ext = defeatDB({ path: ":memory:", ...options })
-  opened.push(ext.db)
-  const client = new DefeatClient({
-    token: "t",
-    extensions: [ext],
-    commands,
-    functions: [defineFunction({ name: "$record", args: [arg.any().rest()], run: (_c, a) => void seen.push(a) })],
-  })
-  await ext.setup?.(client)
-  const exec = (code: string, message: object | undefined = MSG) =>
-    run(compile(code, client.registry), {
-      data: { client, container: new Container(), message, event: message, args: [] },
+const fails = (f: () => unknown) => expect(Promise.resolve().then(f)).rejects
+
+const BACKENDS: [string, string | undefined][] = [
+  ["sqlite", ":memory:"],
+  ["postgres", process.env.DEFEATDB_PG_URL],
+  ["mysql", process.env.DEFEATDB_MYSQL_URL],
+  ["mongodb", process.env.DEFEATDB_MONGO_URL],
+]
+
+for (const [label, target] of BACKENDS) {
+  const base: DefeatDBOptions = label === "sqlite" ? { path: target } : { url: target }
+  const remote = label !== "sqlite"
+
+  const fresh = async (options: DefeatDBOptions = {}) => {
+    const db = new DefeatDB({ ...base, ...options })
+    opened.push(db)
+    await db.wipe()
+    return db
+  }
+
+  const setup = async (options: DefeatDBOptions = {}, commands: Command[] = []) => {
+    const seen: Value[][] = []
+    const ext = defeatDB({ ...base, ...options })
+    opened.push(ext.db)
+    await ext.db.wipe()
+    const client = new DefeatClient({
+      token: "t",
+      extensions: [ext],
+      commands,
+      functions: [defineFunction({ name: "$record", args: [arg.any().rest()], run: (_c, a) => void seen.push(a) })],
     })
-  return { db: ext.db, client, exec, seen }
+    await ext.setup?.(client)
+    const exec = async (code: string, message: object | undefined = MSG) =>
+      run(compile(code, client.registry), {
+        data: { client, container: new Container(), message, event: message, args: [] },
+      })
+    return { db: ext.db, client, exec, seen }
+  }
+
+  describe.skipIf(!target)(label, () => {
+    describe("variables", () => {
+      test("registers every function without clashing with core built-ins", async () => {
+        const { client } = await setup()
+        for (const name of [
+          "$setMemberVar",
+          "$getChannelVar",
+          "$deleteRoleVar",
+          "$setMessageVar",
+          "$setServerVar",
+          "$setVar",
+          "$userLeaderboard",
+          "$serverLeaderboard",
+          "$getMemberLeaderboardPosition",
+          "$globalCooldown",
+          "$searchRecords",
+          "$clearDB",
+          "$dbTransaction",
+          "$dbExport",
+          "$incrementVar",
+        ])
+          expect(client.registry.get(name)).toBeDefined()
+      })
+
+      test("scoped set/get/delete for member, channel, role, message, server and custom", async () => {
+        const { exec, db } = await setup()
+        await exec("$setMemberVar[lvl;3]$setChannelVar[topic;hi]$setRoleVar[perm;yes;r1]$setMessageVar[votes;7]")
+        await exec("$setServerVar[motto;go]$setVar[x;abc;9]")
+        expect(await exec("$getMemberVar[lvl]|$getChannelVar[topic]|$getRoleVar[perm;r1]|$getMessageVar[votes]")).toBe(
+          "3|hi|yes|7",
+        )
+        expect(await exec("$getServerVar[motto]|$getGuildVar[motto]|$getVar[x;abc]")).toBe("go|go|9")
+        expect(await db.get("member", "lvl", "u1", "g1")).toBe(3)
+        expect(await db.get("role", "perm", "r1", "g1")).toBe("yes")
+        expect(await exec("$getMemberVar[lvl;u2;g1;none]|$getVar[x;zzz;fallback]")).toBe("none|fallback")
+        expect(await exec("$getUserVar[nope;;a]|$getGuildVar[nope;;b]|$getGlobalVar[nope;c]")).toBe("a|b|c")
+        expect(await exec("$deleteMemberVar[lvl]$deleteVar[x;abc]$getMemberVar[lvl]|$getVar[x;abc]")).toBe("truetrue|")
+      })
+
+      test("core user/guild/global vars persist through the DefeatDB store", async () => {
+        const { exec, db } = await setup()
+        await exec("$setUserVar[coins;5]$setGuildVar[coins;8]$setGlobalVar[open;true]")
+        expect(await db.get("user", "coins", "u1")).toBe(5)
+        expect(await db.get("guild", "coins", "g1")).toBe(8)
+        expect(await db.get("global", "open")).toBe(true)
+        expect(await exec("$getUserVar[coins]|$hasVar[user;coins]|$deleteUserVar[coins]|$hasVar[user;coins]")).toBe(
+          "5|true|true|false",
+        )
+      })
+
+      test("typed round-trips keep numbers, strings, booleans, JSON and bigint", async () => {
+        const { db, exec } = await setup()
+        const values: Value[] = [42, 1.5, -0.1, "007", "", true, false, null, [1, "a"], { a: { b: [1] } }, 2n ** 70n]
+        for (const [i, v] of values.entries()) await db.set("custom", "v", String(i), v)
+        for (const [i, v] of values.entries()) expect(await db.get("custom", "v", String(i))).toEqual(v)
+        await exec("$setVar[t;1;007]$setVar[t;2;5]")
+        expect(await db.get("custom", "t", "1")).toBe("007")
+        expect(await db.get("custom", "t", "2")).toBe(5)
+      })
+
+      test("declared variables: defaults, coercion and startup validation", async () => {
+        const { db, exec } = await setup({
+          variables: { coins: 100, profile: { type: "json", default: { bio: "" } }, name: { type: "string" } },
+        })
+        expect(await exec("$getUserVar[coins]|$getMemberVar[coins]|$getVar[profile;x]")).toBe('100|100|{"bio":""}')
+        await exec('$setVar[profile;x;{"bio":"hey"}]$setVar[name;x;12]$setUserVar[coins;250]')
+        expect(await db.get("custom", "profile", "x")).toEqual({ bio: "hey" })
+        expect(await db.get("custom", "name", "x")).toBe("12")
+        expect(await db.get("user", "coins", "u1")).toBe(250)
+        await fails(() => exec("$setUserVar[coins;lots]")).toThrow("expects number, got lots")
+        expect(() => new DefeatDB({ ...base, variables: { a: { type: "number", default: "x" } } })).toThrow(
+          "invalid variables",
+        )
+        const fn = await fresh({ variables: { seed: { type: "number", default: () => 7 } } })
+        expect(await fn.get("user", "seed", "u")).toBe(7)
+      })
+
+      test("data persists across reopen", async () => {
+        const options = remote ? {} : { path: tempPath() }
+        const a = await fresh(options)
+        await a.set("user", "coins", "u1", 9)
+        await a.store.set("cd:x", 123, 60_000)
+        await a.close()
+        opened.splice(opened.indexOf(a), 1)
+        const b = new DefeatDB({ ...base, ...options })
+        opened.push(b)
+        expect(await b.get("user", "coins", "u1")).toBe(9)
+        expect(await b.store.get("cd:x")).toBe(123)
+      })
+    })
+
+    describe("atomic operations", () => {
+      test("$incrementVar uses defaults and refuses non-numbers", async () => {
+        const { exec, db } = await setup({ variables: { xp: 10 } })
+        expect(await exec("$incrementVar[user;xp]|$incrementVar[user;xp;5]|$incrementVar[member;xp;-2.5]")).toBe(
+          "11|16|7.5",
+        )
+        await db.set("custom", "s", "a", "text")
+        await fails(() => db.increment("custom", "s", "a")).toThrow("does not hold a number")
+        expect(await db.get("custom", "s", "a")).toBe("text")
+        const typed = await fresh({ variables: { j: { type: "json" } } })
+        expect(() => typed.increment("user", "j")).toThrow("cannot be incremented")
+      })
+
+      test.skipIf(!remote)("concurrent increments from several connections never lose updates", async () => {
+        const dbs = [await fresh(), new DefeatDB(base), new DefeatDB(base), new DefeatDB(base)]
+        opened.push(...dbs.slice(1))
+        await Promise.all(dbs.flatMap((db) => Array.from({ length: 25 }, () => db.increment("user", "hits", "shared"))))
+        expect(await dbs[0]?.get("user", "hits", "shared")).toBe(100)
+      })
+
+      test("increment rejects non-finite amounts and resets the kind of an expired value", async () => {
+        const db = await fresh()
+        expect(() => db.increment("user", "n", "a", Number.NaN)).toThrow("Cannot increment")
+        expect(() => db.increment("user", "n", "a", Number.POSITIVE_INFINITY)).toThrow("Cannot increment")
+        await db.set("custom", "b", "x", 5n, "", 1)
+        await Bun.sleep(5)
+        expect(await db.increment("custom", "b", "x")).toBe(1)
+        expect(await db.get("custom", "b", "x")).toBe(1)
+      })
+
+      test("transactions roll back data and queued events", async () => {
+        const { exec, db, seen } = await setup({}, [{ type: "variableCreate", code: "$record[$data[name]]" }])
+        await fails(() => exec("$dbTransaction[$setVar[a;1;1]$setVar[b;1;x]$incrementVar[custom;b;1;1]]")).toThrow()
+        if (!(db.backend instanceof MongoBackend) || db.backend.transactions)
+          expect(await db.has("custom", "a", "1")).toBe(false)
+        expect(seen).toEqual([])
+        await exec("$dbTransaction[$setVar[c;1;1]]")
+        expect(seen).toEqual([["c"]])
+      })
+
+      test.skipIf(!remote || label === "mongodb")("nested transactions roll back only the inner part", async () => {
+        const db = await fresh()
+        await db.transaction(async () => {
+          await db.set("custom", "outer", "1", 1)
+          await fails(() =>
+            db.transaction(async () => {
+              await db.set("custom", "inner", "1", 1)
+              throw new Error("inner")
+            }),
+          ).toThrow("inner")
+        })
+        expect(await db.has("custom", "outer", "1")).toBe(true)
+        expect(await db.has("custom", "inner", "1")).toBe(false)
+      })
+
+      test("bulk set and bulk delete", async () => {
+        const { exec, db } = await setup()
+        expect(await exec('$bulkSetVar[user;coins;{"a":1,"b":2,"c":3}]')).toBe("3")
+        expect(await db.count("user", "coins")).toBe(3)
+        expect(await exec("$deleteRecords[coins;;user]")).toBe("3")
+        expect(await db.count("user", "coins")).toBe(0)
+      })
+    })
+
+    describe("leaderboards", () => {
+      const seed = async (db: DefeatDB) => {
+        await db.bulkSet("user", "coins", [
+          ["a", 50],
+          ["b", 10],
+          ["c", 30],
+          ["d", 30],
+          ["e", "not a number"],
+        ])
+        await db.bulkSet(
+          "member",
+          "coins",
+          [
+            ["u1", 5],
+            ["u2", 7],
+          ],
+          "g1",
+        )
+        await db.bulkSet("member", "coins", [["u3", 100]], "g2")
+      }
+
+      test("ranked pages, positions, IDs and lengths", async () => {
+        const { exec, db } = await setup()
+        await seed(db)
+        expect(await exec("$userLeaderboard[coins]")).toBe("1. a ~ 50\n2. d ~ 30\n3. c ~ 30\n4. b ~ 10")
+        expect(await exec("$userLeaderboard[coins;asc;2;2;, ]")).toBe("3. d ~ 30, 4. a ~ 50")
+        expect(await exec("$getUserLeaderboardValue[coins;;d]|$getUserLeaderboardPosition[coins;asc;d]")).toBe("2|3")
+        expect(
+          await exec(
+            "$getUserLeaderboardID[coins;;1]|$getUserLeaderboardID[coins;asc;1]|$getUserLeaderboardID[coins;;9]",
+          ),
+        ).toBe("a|b|")
+        expect(
+          await exec(
+            "$getUserLeaderboardLength[coins]|$getUserLeaderboardLength[coins;3]|$getUserLeaderboardLength[coins;3;true]",
+          ),
+        ).toMatch(/^4\|2\|1\.33/)
+        expect(await exec("$getUserLeaderboardValue[coins;;e]")).toBe("0")
+      })
+
+      test("member leaderboards are per guild and custom row code sees env vars", async () => {
+        const { exec, db } = await setup()
+        await seed(db)
+        expect(await exec("$memberLeaderboard[coins]")).toBe("1. u2 ~ 7\n2. u1 ~ 5")
+        expect(await exec("$memberLeaderboard[coins;g2]")).toBe("1. u3 ~ 100")
+        expect(await exec("$getMemberLeaderboardValue[coins]|$getMemberLeaderboardID[coins;;1;g2]")).toBe("2|u3")
+        expect(await exec("$memberLeaderboard[coins;;;;;;r;p;#$get[p] $env[r;id]=$env[r;value]]")).toBe(
+          "#1 u2=7\n#2 u1=5",
+        )
+        expect(await exec("$getMemberLeaderboardLength[coins;g1]")).toBe("2")
+      })
+
+      test("guild and channel leaderboards with aliases", async () => {
+        const { exec, db } = await setup()
+        await db.set("guild", "pts", "g1", 3)
+        await db.set("guild", "pts", "g2", 9)
+        await exec("$setChannelVar[msgs;4]$setChannelVar[msgs;8;c2]")
+        expect(
+          await exec("$serverLeaderboard[pts]|$getGuildLeaderboardPosition[pts]|$getServerLeaderboardID[pts;;1]"),
+        ).toBe("1. g2 ~ 9\n2. g1 ~ 3|2|g2")
+        expect(
+          await exec("$channelLeaderboard[msgs]|$getChannelLeaderboardValue[msgs]|$getChannelLeaderboardID[msgs;;1]"),
+        ).toBe("1. c2 ~ 8\n2. c1 ~ 4|2|c2")
+      })
+
+      test("fractional limits, offsets and positions do not throw", async () => {
+        const { exec, db } = await setup()
+        await seed(db)
+        expect(await db.leaderboard("user", "coins", { limit: 1.5, offset: 1.5 })).toEqual([
+          { id: "d", value: 30, position: 2 },
+        ])
+        expect(await db.leaderboard("user", "coins", { limit: 0 })).toEqual([])
+        expect(await exec("$userLeaderboard[coins;desc;1.5;2]|$getUserLeaderboardID[coins;;1.5]")).toBe("2. d ~ 30|a")
+      })
+    })
+
+    describe("expiry and cooldowns", () => {
+      test("$expireVar hides values after the TTL and increments restart", async () => {
+        const { exec, db } = await setup()
+        await exec("$setUserVar[boost;5]$setUserVar[keep;1]")
+        expect(await exec("$expireVar[user;boost;40ms]|$expireVar[user;keep;0]")).toBe("true|true")
+        expect(Number(await exec("$getVarExpiry[user;boost]"))).toBeGreaterThan(0)
+        await Bun.sleep(60)
+        expect(await exec("$getUserVar[boost]|$hasVar[user;boost]|$getVarExpiry[user;boost]")).toBe("|false|0")
+        expect(await db.count("user", "boost")).toBe(0)
+        expect(await db.increment("user", "boost", "u1")).toBe(1)
+        await db.sweep()
+        expect(await exec("$expireVar[user;nothing;1s]")).toBe("false")
+      })
+
+      test("global cooldown and core cooldowns are stored persistently", async () => {
+        const { exec, db } = await setup()
+        expect(await exec("$globalCooldown[daily;1h;wait $get[cooldown]]ok")).toBe("ok")
+        expect(await exec("$globalCooldown[daily;1h;wait]ok")).toBe("wait")
+        expect(await exec("$globalCooldown[daily;1h]ok")).toBeNull()
+        expect(Number(await exec("$getGlobalCooldownTime[daily]"))).toBeGreaterThan(3_500_000)
+        await exec("$deleteGlobalCooldown[daily]")
+        expect(await exec("$getGlobalCooldownTime[daily]")).toBe("0")
+        expect(await db.kvList("cd:")).toEqual([])
+      })
+
+      test("reference-style cooldowns override core ones and share its storage keys", async () => {
+        const { exec, db } = await setup()
+        expect(await exec("$userCooldown[daily;1m;left $get[cooldown]]ok")).toBe("ok")
+        expect(await exec("$userCooldown[daily;1m;wait]ok")).toBe("wait")
+        expect(await exec("$userCooldown[daily;1m;wait;u2]ok")).toBe("ok")
+        expect(await exec("$memberCooldown[rob;1h]$channelCooldown[spam;5s]$guildCooldown[raid;1d]")).toBe("")
+        expect((await db.kvList("cd:")).map(([k]) => k)).toEqual([
+          "cd:daily_user_u1",
+          "cd:daily_user_u2",
+          "cd:raid_guild_g1",
+          "cd:rob_member_g1_u1",
+          "cd:spam_channel_c1",
+        ])
+        expect(Number(await exec("$getCooldownTime[daily_user_u1]"))).toBeGreaterThan(0)
+        expect(Number(await exec("$getMemberCooldownTime[rob]"))).toBeGreaterThan(3_500_000)
+        await exec("$deleteUserCooldown[daily]$deleteMemberCooldown[rob;u1;g1]")
+        expect(
+          await exec("$getUserCooldownTime[daily]|$getMemberCooldownTime[rob]|$getUserCooldownTime[daily;u2]"),
+        ).toMatch(/^0\|0\|[1-9]/)
+      })
+    })
+
+    describe("events", () => {
+      test("variableCreate, variableUpdate and variableDelete run as DefeatScript commands", async () => {
+        const { exec, seen } = await setup({}, [
+          { type: "variableCreate", code: "$record[create;$data[type];$data[name];$data[id];$data[value]]" },
+          { type: "variableUpdate", code: "$record[update;$oldData[value];$newData[value];$newData[guildId]]" },
+          { type: "variableDelete", code: "$record[delete;$data[name];$data[value]]" },
+        ])
+        await exec(
+          "$setMemberVar[lvl;1]$setMemberVar[lvl;2]$incrementVar[member;lvl;3]$deleteMemberVar[lvl]$deleteMemberVar[lvl]",
+        )
+        expect(seen).toEqual([
+          ["create", "member", "lvl", "u1", 1],
+          ["update", 1, 2, "g1"],
+          ["update", 2, 5, "g1"],
+          ["delete", "lvl", 5],
+        ])
+      })
+
+      test("bulk delete emits one event per record", async () => {
+        const { exec, seen } = await setup({}, [{ type: "variableDelete", code: "$record[$data[id]]" }])
+        await exec("$setVar[a;1;x]$setVar[a;2;y]$deleteVars[a]")
+        expect(seen).toEqual([["1"], ["2"]])
+      })
+
+      test("variable events fire through client.emit", async () => {
+        const { client, db, seen } = await setup({}, [
+          { type: "variableUpdate", code: "$record[$oldData[value];$newData[value]]" },
+        ])
+        client.emit("variableUpdate", { event: { value: 2 }, old: { value: 1 } })
+        await db.set("user", "x", "u", 1)
+        await db.set("user", "x", "u", 3)
+        expect(seen).toEqual([
+          [1, 2],
+          [1, 3],
+        ])
+      })
+    })
+
+    describe("advanced and backup", () => {
+      test("search, get, wipe and ping", async () => {
+        const { exec } = await setup()
+        await exec("$setVar[apple;1;red]$setVar[apricot;2;orange]$setUserVar[banana;yellow]")
+        expect(JSON.parse((await exec("$searchDB[ap%]")) as string).map((r: { name: string }) => r.name)).toEqual([
+          "apple",
+          "apricot",
+        ])
+        expect(JSON.parse((await exec("$searchRecords[;;user]")) as string)).toEqual([
+          { type: "user", name: "banana", id: "u1", guildId: "", value: "yellow", expires: 0 },
+        ])
+        expect(JSON.parse((await exec("$searchDB[;;;%ang%]")) as string)[0].id).toBe("2")
+        expect(JSON.parse((await exec("$getDB")) as string).length).toBe(3)
+        expect(Number(await exec("$dbPing"))).toBeGreaterThanOrEqual(0)
+        await exec("$wipeDB")
+        expect(await exec("$getDB")).toBe("[]")
+      })
+
+      test("export and import round-trip", async () => {
+        const { exec, db } = await setup()
+        await exec("$setUserVar[coins;5]$setVar[p;x;hello]$globalCooldown[c;1h]")
+        await db.set("custom", "obj", "y", { a: [1, 2] }, "", 60_000)
+        const backup = await db.export()
+        await db.wipe()
+        expect(await db.import(backup)).toBe(4)
+        expect(await db.export()).toEqual(backup)
+        expect(await db.get("custom", "obj", "y")).toEqual({ a: [1, 2] })
+        expect(await db.ttl("custom", "obj", "y")).toBeGreaterThan(0)
+        const json = (await exec("$dbExport")) as string
+        await exec("$wipeDB")
+        expect(await exec(`$dbImport[${json};true]|$getUserVar[coins]`)).toBe("4|5")
+        expect(() => db.import({ version: 2 } as never)).toThrow("Invalid DefeatDB backup")
+        await fails(() => exec('$dbImport[{"version":1,"vars":[{"type":"bad"}],"kv":[]}]')).toThrow(
+          "Invalid backup record",
+        )
+      })
+
+      test("names without % match exactly, so bulk deletes never hit look-alike names", async () => {
+        const { db, exec } = await setup()
+        for (const name of ["my_var", "myXvar", "MY_VAR"]) await db.set("custom", name, "1", 5)
+        expect(await exec("$deleteVars[my_var]")).toBe("1")
+        expect((await db.find()).map((r) => r.name)).toEqual(["MY_VAR", "myXvar"])
+        expect((await db.find({ value: "5" })).length).toBe(2)
+        expect((await db.find({ name: "my%" })).length).toBe(2)
+      })
+
+      test("kvList prefixes with astral characters and malformed backup entries", async () => {
+        const db = await fresh()
+        await db.kvSet("a\u{1F600}b", 1)
+        await db.kvSet("a\u{1F600}", 2)
+        await db.kvSet("ab", 3)
+        expect(await db.kvList("a\u{1F600}")).toEqual([
+          ["a\u{1F600}", 2],
+          ["a\u{1F600}b", 1],
+        ])
+        await fails(() => db.import({ version: 1, vars: [null], kv: [] } as never)).toThrow("Invalid backup record")
+        await fails(() => db.import({ version: 1, vars: [], kv: [null] } as never)).toThrow("Invalid backup entry")
+      })
+    })
+  })
 }
 
-describe("variables", () => {
-  test("registers every function without clashing with core built-ins", async () => {
-    const { client } = await setup()
-    for (const name of [
-      "$setMemberVar",
-      "$getChannelVar",
-      "$deleteRoleVar",
-      "$setMessageVar",
-      "$setServerVar",
-      "$setVar",
-      "$userLeaderboard",
-      "$serverLeaderboard",
-      "$getMemberLeaderboardPosition",
-      "$globalCooldown",
-      "$searchRecords",
-      "$clearDB",
-      "$dbTransaction",
-      "$dbExport",
-      "$incrementVar",
-    ])
-      expect(client.registry.get(name)).toBeDefined()
-  })
-
-  test("scoped set/get/delete for member, channel, role, message, server and custom", async () => {
-    const { exec, db } = await setup()
-    exec("$setMemberVar[lvl;3]$setChannelVar[topic;hi]$setRoleVar[perm;yes;r1]$setMessageVar[votes;7]")
-    exec("$setServerVar[motto;go]$setVar[x;abc;9]")
-    expect(exec("$getMemberVar[lvl]|$getChannelVar[topic]|$getRoleVar[perm;r1]|$getMessageVar[votes]")).toBe(
-      "3|hi|yes|7",
-    )
-    expect(exec("$getServerVar[motto]|$getGuildVar[motto]|$getVar[x;abc]")).toBe("go|go|9")
-    expect(db.get("member", "lvl", "u1", "g1")).toBe(3)
-    expect(db.get("role", "perm", "r1", "g1")).toBe("yes")
-    expect(exec("$getMemberVar[lvl;u2;g1;none]|$getVar[x;zzz;fallback]")).toBe("none|fallback")
-    expect(exec("$getUserVar[nope;;a]|$getGuildVar[nope;;b]|$getGlobalVar[nope;c]")).toBe("a|b|c")
-    expect(exec("$deleteMemberVar[lvl]$deleteVar[x;abc]$getMemberVar[lvl]|$getVar[x;abc]")).toBe("truetrue|")
-  })
-
-  test("core user/guild/global vars persist through the DefeatDB store", async () => {
-    const { exec, db } = await setup()
-    exec("$setUserVar[coins;5]$setGuildVar[coins;8]$setGlobalVar[open;true]")
-    expect(db.get("user", "coins", "u1")).toBe(5)
-    expect(db.get("guild", "coins", "g1")).toBe(8)
-    expect(db.get("global", "open")).toBe(true)
-    expect(exec("$getUserVar[coins]|$hasVar[user;coins]|$deleteUserVar[coins]|$hasVar[user;coins]")).toBe(
-      "5|true|true|false",
-    )
-  })
-
-  test("typed round-trips keep numbers, strings, booleans, JSON and bigint", async () => {
-    const { db, exec } = await setup()
-    const values: Value[] = [42, 1.5, -0.1, "007", "", true, false, null, [1, "a"], { a: { b: [1] } }, 2n ** 70n]
-    values.forEach((v, i) => {
-      db.set("custom", "v", String(i), v)
-    })
-    values.forEach((v, i) => {
-      expect(db.get("custom", "v", String(i))).toEqual(v)
-    })
-    exec("$setVar[t;1;007]$setVar[t;2;5]")
-    expect(db.get("custom", "t", "1")).toBe("007")
-    expect(db.get("custom", "t", "2")).toBe(5)
-  })
-
-  test("declared variables: defaults, coercion and startup validation", async () => {
-    const { db, exec } = await setup({
-      variables: { coins: 100, profile: { type: "json", default: { bio: "" } }, name: { type: "string" } },
-    })
-    expect(exec("$getUserVar[coins]|$getMemberVar[coins]|$getVar[profile;x]")).toBe('100|100|{"bio":""}')
-    exec('$setVar[profile;x;{"bio":"hey"}]$setVar[name;x;12]$setUserVar[coins;250]')
-    expect(db.get("custom", "profile", "x")).toEqual({ bio: "hey" })
-    expect(db.get("custom", "name", "x")).toBe("12")
-    expect(db.get("user", "coins", "u1")).toBe(250)
-    expect(() => exec("$setUserVar[coins;lots]")).toThrow("expects number, got lots")
-    expect(() => new DefeatDB({ path: ":memory:", variables: { a: { type: "number", default: "x" } } })).toThrow(
-      "invalid variables",
-    )
-    const fn = new DefeatDB({ path: ":memory:", variables: { seed: { type: "number", default: () => 7 } } })
-    opened.push(fn)
-    expect(fn.get("user", "seed", "u")).toBe(7)
-  })
-
-  test("data persists across reopen", () => {
-    const path = tempPath()
-    const a = new DefeatDB({ path })
-    a.set("user", "coins", "u1", 9)
-    a.store.set("cd:x", 123, 60_000)
-    a.close()
-    const b = new DefeatDB({ path })
-    opened.push(b)
-    expect(b.get("user", "coins", "u1")).toBe(9)
-    expect(b.store.get("cd:x")).toBe(123)
-  })
-})
-
-describe("atomic operations", () => {
-  test("$incrementVar uses defaults and refuses non-numbers", async () => {
-    const { exec, db } = await setup({ variables: { xp: 10 } })
-    expect(exec("$incrementVar[user;xp]|$incrementVar[user;xp;5]|$incrementVar[member;xp;-2.5]")).toBe("11|16|7.5")
-    db.set("custom", "s", "a", "text")
-    expect(() => db.increment("custom", "s", "a")).toThrow("does not hold a number")
-    expect(() => new DefeatDB({ path: ":memory:", variables: { j: { type: "json" } } }).increment("user", "j")).toThrow(
-      "cannot be incremented",
-    )
-  })
-
+describe("sqlite only", () => {
   const parallel = async (n: number, tx: boolean) => {
     const path = tempPath()
-    new DefeatDB({ path }).close()
+    await new DefeatDB({ path }).close()
     const workers = Array.from({ length: 4 }, () => new Worker(new URL("./increment-worker.ts", import.meta.url)))
     await Promise.all(
       workers.map(
@@ -179,100 +474,28 @@ describe("atomic operations", () => {
     expect((await parallel(500, true)).get("user", "tx", "shared")).toBe(2000)
   })
 
-  test("increment rejects non-finite amounts and resets the kind of an expired value", () => {
+  test("operations stay synchronous and nested transactions roll back only the inner part", () => {
     const db = new DefeatDB({ path: ":memory:" })
     opened.push(db)
-    expect(() => db.increment("user", "n", "a", Number.NaN)).toThrow("Cannot increment")
-    expect(() => db.increment("user", "n", "a", Number.POSITIVE_INFINITY)).toThrow("Cannot increment")
-    db.set("custom", "b", "x", 5n, "", 1)
-    const start = Date.now()
-    while (Date.now() - start < 5);
-    expect(db.increment("custom", "b", "x")).toBe(1)
-    expect(db.get("custom", "b", "x")).toBe(1)
+    expect(db.increment("user", "n", "a")).toBe(1)
+    db.transaction(() => {
+      db.set("custom", "outer", "1", 1)
+      expect(() =>
+        db.transaction(() => {
+          db.set("custom", "inner", "1", 1)
+          throw new Error("inner")
+        }),
+      ).toThrow("inner")
+    })
+    expect(db.has("custom", "outer", "1")).toBe(true)
+    expect(db.has("custom", "inner", "1")).toBe(false)
+    expect(() => db.transaction(async () => {})).toThrow("must be synchronous")
   })
 
-  test("transactions roll back data and queued events", async () => {
-    const { exec, db, seen } = await setup({}, [{ type: "variableCreate", code: "$record[$data[name]]" }])
-    expect(() => exec("$dbTransaction[$setVar[a;1;1]$setVar[b;1;x]$incrementVar[custom;b;1;1]]")).toThrow()
-    expect(db.has("custom", "a", "1")).toBe(false)
-    expect(seen).toEqual([])
-    exec("$dbTransaction[$setVar[a;1;1]]")
-    expect(seen).toEqual([["a"]])
-  })
-
-  test("bulk set and bulk delete", async () => {
-    const { exec, db } = await setup()
-    expect(exec('$bulkSetVar[user;coins;{"a":1,"b":2,"c":3}]')).toBe("3")
-    expect(db.count("user", "coins")).toBe(3)
-    expect(exec("$deleteRecords[coins;;user]")).toBe("3")
-    expect(db.count("user", "coins")).toBe(0)
-  })
-})
-
-describe("leaderboards", () => {
-  const seed = (db: DefeatDB) => {
-    db.bulkSet("user", "coins", [
-      ["a", 50],
-      ["b", 10],
-      ["c", 30],
-      ["d", 30],
-      ["e", "not a number"],
-    ])
-    db.bulkSet(
-      "member",
-      "coins",
-      [
-        ["u1", 5],
-        ["u2", 7],
-      ],
-      "g1",
-    )
-    db.bulkSet("member", "coins", [["u3", 100]], "g2")
-  }
-
-  test("ranked pages, positions, IDs and lengths", async () => {
-    const { exec, db } = await setup()
-    seed(db)
-    expect(exec("$userLeaderboard[coins]")).toBe("1. a ~ 50\n2. d ~ 30\n3. c ~ 30\n4. b ~ 10")
-    expect(exec("$userLeaderboard[coins;asc;2;2;, ]")).toBe("3. d ~ 30, 4. a ~ 50")
-    expect(exec("$getUserLeaderboardValue[coins;;d]|$getUserLeaderboardPosition[coins;asc;d]")).toBe("2|3")
-    expect(
-      exec("$getUserLeaderboardID[coins;;1]|$getUserLeaderboardID[coins;asc;1]|$getUserLeaderboardID[coins;;9]"),
-    ).toBe("a|b|")
-    expect(
-      exec(
-        "$getUserLeaderboardLength[coins]|$getUserLeaderboardLength[coins;3]|$getUserLeaderboardLength[coins;3;true]",
-      ),
-    ).toMatch(/^4\|2\|1\.33/)
-    expect(exec("$getUserLeaderboardValue[coins;;e]")).toBe("0")
-  })
-
-  test("member leaderboards are per guild and custom row code sees env vars", async () => {
-    const { exec, db } = await setup()
-    seed(db)
-    expect(exec("$memberLeaderboard[coins]")).toBe("1. u2 ~ 7\n2. alice ~ 5".replace("alice", "u1"))
-    expect(exec("$memberLeaderboard[coins;g2]")).toBe("1. u3 ~ 100")
-    expect(exec("$getMemberLeaderboardValue[coins]|$getMemberLeaderboardID[coins;;1;g2]")).toBe("2|u3")
-    expect(exec("$memberLeaderboard[coins;;;;;;r;p;#$get[p] $env[r;id]=$env[r;value]]")).toBe("#1 u2=7\n#2 u1=5")
-    expect(exec("$getMemberLeaderboardLength[coins;g1]")).toBe("2")
-  })
-
-  test("guild and channel leaderboards with aliases", async () => {
-    const { exec, db } = await setup()
-    db.set("guild", "pts", "g1", 3)
-    db.set("guild", "pts", "g2", 9)
-    exec("$setChannelVar[msgs;4]$setChannelVar[msgs;8;c2]")
-    expect(exec("$serverLeaderboard[pts]|$getGuildLeaderboardPosition[pts]|$getServerLeaderboardID[pts;;1]")).toBe(
-      "1. g2 ~ 9\n2. g1 ~ 3|2|g2",
-    )
-    expect(exec("$channelLeaderboard[msgs]|$getChannelLeaderboardValue[msgs]|$getChannelLeaderboardID[msgs;;1]")).toBe(
-      "1. c2 ~ 8\n2. c1 ~ 4|2|c2",
-    )
-  })
-
-  test("rank queries use the index", async () => {
-    const { db } = await setup()
-    const plan = db.driver
+  test("rank queries use the index", () => {
+    const db = new DefeatDB({ path: ":memory:" })
+    opened.push(db)
+    const plan = (db.backend as SqliteBackend).driver
       .prepare(
         "EXPLAIN QUERY PLAN SELECT id, value FROM vars WHERE type = 'user' AND name = 'c' AND guild = '' AND typeof(value) IN ('integer','real') AND (expires = 0 OR expires > 1) ORDER BY value DESC, id DESC LIMIT 10",
       )
@@ -280,145 +503,6 @@ describe("leaderboards", () => {
     const detail = plan.map((p) => p.detail).join(" ")
     expect(detail).toContain("COVERING INDEX vars_rank")
     expect(detail).not.toContain("TEMP B-TREE")
-  })
-
-  test("fractional limits, offsets and positions do not throw", async () => {
-    const { exec, db } = await setup()
-    seed(db)
-    expect(db.leaderboard("user", "coins", { limit: 1.5, offset: 1.5 })).toEqual([{ id: "d", value: 30, position: 2 }])
-    expect(exec("$userLeaderboard[coins;desc;1.5;2]|$getUserLeaderboardID[coins;;1.5]")).toBe("2. d ~ 30|a")
-  })
-})
-
-describe("expiry and cooldowns", () => {
-  test("$expireVar hides values after the TTL and increments restart", async () => {
-    const { exec, db } = await setup()
-    exec("$setUserVar[boost;5]")
-    expect(exec("$expireVar[user;boost;40ms]")).toBe("true")
-    expect(Number(exec("$getVarExpiry[user;boost]"))).toBeGreaterThan(0)
-    await Bun.sleep(60)
-    expect(exec("$getUserVar[boost]|$hasVar[user;boost]|$getVarExpiry[user;boost]")).toBe("|false|0")
-    expect(db.count("user", "boost")).toBe(0)
-    expect(db.increment("user", "boost", "u1")).toBe(1)
-    db.sweep()
-    expect(exec("$expireVar[user;nothing;1s]")).toBe("false")
-  })
-
-  test("global cooldown and core cooldowns are stored persistently", async () => {
-    const { exec, db } = await setup()
-    expect(exec("$globalCooldown[daily;1h;wait $get[cooldown]]ok")).toBe("ok")
-    expect(exec("$globalCooldown[daily;1h;wait]ok")).toBe("wait")
-    expect(exec("$globalCooldown[daily;1h]ok")).toBeNull()
-    expect(Number(exec("$getGlobalCooldownTime[daily]"))).toBeGreaterThan(3_500_000)
-    exec("$deleteGlobalCooldown[daily]")
-    expect(exec("$getGlobalCooldownTime[daily]")).toBe("0")
-    expect(db.kvList("cd:")).toEqual([])
-  })
-
-  test("reference-style cooldowns override core ones and share its storage keys", async () => {
-    const { exec, db } = await setup()
-    expect(exec("$userCooldown[daily;1m;left $get[cooldown]]ok")).toBe("ok")
-    expect(exec("$userCooldown[daily;1m;wait]ok")).toBe("wait")
-    expect(exec("$userCooldown[daily;1m;wait;u2]ok")).toBe("ok")
-    expect(exec("$memberCooldown[rob;1h]$channelCooldown[spam;5s]$guildCooldown[raid;1d]")).toBe("")
-    expect(db.kvList("cd:").map(([k]) => k)).toEqual([
-      "cd:daily_user_u1",
-      "cd:daily_user_u2",
-      "cd:raid_guild_g1",
-      "cd:rob_member_g1_u1",
-      "cd:spam_channel_c1",
-    ])
-    expect(Number(exec("$getCooldownTime[daily_user_u1]"))).toBeGreaterThan(0)
-    expect(Number(exec("$getMemberCooldownTime[rob]"))).toBeGreaterThan(3_500_000)
-    exec("$deleteUserCooldown[daily]$deleteMemberCooldown[rob;u1;g1]")
-    expect(exec("$getUserCooldownTime[daily]|$getMemberCooldownTime[rob]|$getUserCooldownTime[daily;u2]")).toMatch(
-      /^0\|0\|[1-9]/,
-    )
-  })
-})
-
-describe("events", () => {
-  test("variableCreate, variableUpdate and variableDelete run as DefeatScript commands", async () => {
-    const { exec, seen } = await setup({}, [
-      { type: "variableCreate", code: "$record[create;$data[type];$data[name];$data[id];$data[value]]" },
-      { type: "variableUpdate", code: "$record[update;$oldData[value];$newData[value];$newData[guildId]]" },
-      { type: "variableDelete", code: "$record[delete;$data[name];$data[value]]" },
-    ])
-    exec(
-      "$setMemberVar[lvl;1]$setMemberVar[lvl;2]$incrementVar[member;lvl;3]$deleteMemberVar[lvl]$deleteMemberVar[lvl]",
-    )
-    expect(seen).toEqual([
-      ["create", "member", "lvl", "u1", 1],
-      ["update", 1, 2, "g1"],
-      ["update", 2, 5, "g1"],
-      ["delete", "lvl", 5],
-    ])
-  })
-
-  test("bulk delete emits one event per record", async () => {
-    const { exec, seen } = await setup({}, [{ type: "variableDelete", code: "$record[$data[id]]" }])
-    exec("$setVar[a;1;x]$setVar[a;2;y]$deleteVars[a]")
-    expect(seen).toEqual([["1"], ["2"]])
-  })
-})
-
-describe("advanced and backup", () => {
-  test("search, get, wipe and ping", async () => {
-    const { exec } = await setup()
-    exec("$setVar[apple;1;red]$setVar[apricot;2;orange]$setUserVar[banana;yellow]")
-    expect(JSON.parse(exec("$searchDB[ap%]") as string).map((r: { name: string }) => r.name)).toEqual([
-      "apple",
-      "apricot",
-    ])
-    expect(JSON.parse(exec("$searchRecords[;;user]") as string)).toEqual([
-      { type: "user", name: "banana", id: "u1", guildId: "", value: "yellow", expires: 0 },
-    ])
-    expect(JSON.parse(exec("$searchDB[;;;%ang%]") as string)[0].id).toBe("2")
-    expect(JSON.parse(exec("$getDB") as string).length).toBe(3)
-    expect(Number(exec("$dbPing"))).toBeGreaterThanOrEqual(0)
-    exec("$wipeDB")
-    expect(exec("$getDB")).toBe("[]")
-  })
-
-  test("export and import round-trip, including into a fresh database", async () => {
-    const { exec, db } = await setup()
-    exec("$setUserVar[coins;5]$setVar[p;x;hello]$globalCooldown[c;1h]")
-    db.set("custom", "obj", "y", { a: [1, 2] }, "", 60_000)
-    const backup = db.export()
-    const other = new DefeatDB({ path: ":memory:" })
-    opened.push(other)
-    expect(other.import(backup)).toBe(4)
-    expect(other.export()).toEqual(backup)
-    expect(other.get("custom", "obj", "y")).toEqual({ a: [1, 2] })
-    expect(other.ttl("custom", "obj", "y")).toBeGreaterThan(0)
-    const json = exec("$dbExport") as string
-    exec("$wipeDB")
-    expect(exec(`$dbImport[${json};true]|$getUserVar[coins]`)).toBe("4|5")
-    expect(() => other.import({ version: 2 } as never)).toThrow("Invalid DefeatDB backup")
-    expect(() => exec('$dbImport[{"version":1,"vars":[{"type":"bad"}],"kv":[]}]')).toThrow("Invalid backup record")
-  })
-
-  test("names without % match exactly, so bulk deletes never hit look-alike names", async () => {
-    const { db, exec } = await setup()
-    for (const name of ["my_var", "myXvar", "MY_VAR"]) db.set("custom", name, "1", 5)
-    expect(exec("$deleteVars[my_var]")).toBe("1")
-    expect(db.find().map((r) => r.name)).toEqual(["MY_VAR", "myXvar"])
-    expect(db.find({ value: "5" }).length).toBe(2)
-    expect(db.find({ name: "my%" }).length).toBe(2)
-  })
-
-  test("kvList prefixes with astral characters and malformed backup entries", () => {
-    const db = new DefeatDB({ path: ":memory:" })
-    opened.push(db)
-    db.kvSet("a\u{1F600}b", 1)
-    db.kvSet("a\u{1F600}", 2)
-    db.kvSet("ab", 3)
-    expect(db.kvList("a\u{1F600}")).toEqual([
-      ["a\u{1F600}", 2],
-      ["a\u{1F600}b", 1],
-    ])
-    expect(() => db.import({ version: 1, vars: [null], kv: [] } as never)).toThrow("Invalid backup record")
-    expect(() => db.import({ version: 1, vars: [], kv: [null] } as never)).toThrow("Invalid backup entry")
   })
 
   test("the extension provides the client store, an explicit store option wins", () => {
@@ -430,16 +514,7 @@ describe("advanced and backup", () => {
     expect(new DefeatClient({ token: "t", extensions: [ext], store: own.store }).store).toBe(own.store)
   })
 
-  test("variable events fire through client.emit", async () => {
-    const { client, db, seen } = await setup({}, [
-      { type: "variableUpdate", code: "$record[$oldData[value];$newData[value]]" },
-    ])
-    client.emit("variableUpdate", { event: { value: 2 }, old: { value: 1 } })
-    db.set("user", "x", "u", 1)
-    db.set("user", "x", "u", 3)
-    expect(seen).toEqual([
-      [1, 2],
-      [1, 3],
-    ])
+  test("unknown URL schemes fail clearly", () => {
+    expect(() => new DefeatDB({ url: "redis://x" })).toThrow('Unsupported database URL scheme "redis"')
   })
 })
