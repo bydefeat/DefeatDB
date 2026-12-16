@@ -1,6 +1,7 @@
-import { afterEach, describe, expect, test } from "bun:test"
+import { Database } from "bun:sqlite"
+import { afterEach, describe, expect, setSystemTime, test } from "bun:test"
 import { AsyncLocalStorage, AsyncResource } from "node:async_hooks"
-import { mkdtempSync, rmSync } from "node:fs"
+import { mkdirSync, mkdtempSync, rmSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import {
@@ -16,7 +17,15 @@ import {
   type Value,
   withTenant,
 } from "@bydefeat/defeatscript"
-import { DefeatDB, type DefeatDBOptions, defeatDB, MongoBackend, SqlBackend, type SqliteBackend } from "@/index"
+import {
+  DefeatDB,
+  type DefeatDBOptions,
+  defeatDB,
+  MongoBackend,
+  RedisBackend,
+  SqlBackend,
+  SqliteBackend,
+} from "@/index"
 
 const MSG = { id: "m1", channel_id: "c1", guild_id: "g1", author: { id: "u1", username: "alice" } }
 const opened: DefeatDB[] = []
@@ -90,7 +99,6 @@ for (const [label, target] of BACKENDS) {
           "$userLeaderboard",
           "$serverLeaderboard",
           "$getMemberLeaderboardPosition",
-          "$globalCooldown",
           "$searchRecords",
           "$clearDB",
           "$dbTransaction",
@@ -355,36 +363,22 @@ for (const [label, target] of BACKENDS) {
         expect(await exec("$expireVar[user;nothing;1s]")).toBe("false")
       })
 
-      test("global cooldown and core cooldowns are stored persistently", async () => {
-        const { exec, db } = await setup()
-        expect(await exec("$globalCooldown[daily;1h;wait $get[cooldown]]ok")).toBe("ok")
-        expect(await exec("$globalCooldown[daily;1h;wait]ok")).toBe("wait")
-        expect(await exec("$globalCooldown[daily;1h]ok")).toBeNull()
-        expect(Number(await exec("$getGlobalCooldownTime[daily]"))).toBeGreaterThan(3_500_000)
-        await exec("$deleteGlobalCooldown[daily]")
-        expect(await exec("$getGlobalCooldownTime[daily]")).toBe("0")
-        expect(await db.kvList("cd:")).toEqual([])
-      })
-
-      test("reference-style cooldowns override core ones and share its storage keys", async () => {
-        const { exec, db } = await setup()
-        expect(await exec("$userCooldown[daily;1m;left $get[cooldown]]ok")).toBe("ok")
-        expect(await exec("$userCooldown[daily;1m;wait]ok")).toBe("wait")
-        expect(await exec("$userCooldown[daily;1m;wait;u2]ok")).toBe("ok")
-        expect(await exec("$memberCooldown[rob;1h]$channelCooldown[spam;5s]$guildCooldown[raid;1d]")).toBe("")
-        expect((await db.kvList("cd:")).map(([k]) => k)).toEqual([
-          "cd:daily_user_u1",
-          "cd:daily_user_u2",
-          "cd:raid_guild_g1",
-          "cd:rob_member_g1_u1",
-          "cd:spam_channel_c1",
-        ])
-        expect(Number(await exec("$getCooldownTime[daily_user_u1]"))).toBeGreaterThan(0)
-        expect(Number(await exec("$getMemberCooldownTime[rob]"))).toBeGreaterThan(3_500_000)
-        await exec("$deleteUserCooldown[daily]$deleteMemberCooldown[rob;u1;g1]")
-        expect(
-          await exec("$getUserCooldownTime[daily]|$getMemberCooldownTime[rob]|$getUserCooldownTime[daily;u2]"),
-        ).toMatch(/^0\|0\|[1-9]/)
+      test("cooldowns are core's, kept in the DefeatDB store", async () => {
+        const { exec, db, client } = await setup()
+        expect(client.registry.get("$userCooldown")?.args).toHaveLength(3)
+        expect(client.registry.get("$globalCooldown")).toBeUndefined()
+        expect(await exec("$cooldown[daily;1h;wait $get[cooldown]]ok")).toBe("ok")
+        expect(await exec("$cooldown[daily;1h;wait]ok")).toBe("wait")
+        expect(await exec("$userCooldown[u1;1m;wait]ok")).toBe("ok")
+        expect(await exec("$userCooldown[u1;1m;wait]ok")).toBe("wait")
+        expect(await exec("$memberCooldown[g1;u1;1h]$channelCooldown[c1;5s]$guildCooldown[g1;1d]")).toBe("")
+        const keys = (await db.store.list("cd:")).map(([k]) => k)
+        expect(keys).toHaveLength(5)
+        expect(keys).toContain("cd:daily")
+        expect(Number(await db.store.get("cd:daily"))).toBeGreaterThan(Date.now())
+        expect(Number(await exec("$getUserCooldownTime[u1]"))).toBeGreaterThan(0)
+        await exec("$deleteCooldown[daily]$deleteUserCooldown[u1]")
+        expect(await exec("$getCooldownTime[daily]|$getUserCooldownTime[u1]")).toBe("0|0")
       })
     })
 
@@ -446,7 +440,7 @@ for (const [label, target] of BACKENDS) {
 
       test("export and import round-trip", async () => {
         const { exec, db } = await setup()
-        await exec("$setUserVar[coins;5]$setVar[p;x;hello]$globalCooldown[c;1h]")
+        await exec("$setUserVar[coins;5]$setVar[p;x;hello]$cooldown[c;1h]")
         await db.set("custom", "obj", "y", { a: [1, 2] }, "", 60_000)
         const backup = await db.export()
         await db.wipe()
@@ -483,6 +477,35 @@ for (const [label, target] of BACKENDS) {
         ])
         await fails(() => db.import({ version: 1, vars: [null], kv: [] } as never)).toThrow("Invalid backup record")
         await fails(() => db.import({ version: 1, vars: [], kv: [null] } as never)).toThrow("Invalid backup entry")
+      })
+
+      test("an import that clears first wipes nothing when a record is invalid", async () => {
+        const db = await fresh()
+        await db.set("user", "coins", "u1", 5)
+        await db.kvSet("k", 1)
+        const good = { type: "user", name: "coins", id: "u2", guildId: "", value: 9, expires: 0 }
+        await fails(() => db.import({ version: 1, vars: [good, { type: "bad" }], kv: [] } as never, true)).toThrow(
+          "Invalid backup record",
+        )
+        await fails(() => db.import({ version: 1, vars: [good], kv: [{ key: 1 }] } as never, true)).toThrow(
+          "Invalid backup entry",
+        )
+        expect(await db.get("user", "coins", "u1")).toBe(5)
+        expect(await db.get("user", "coins", "u2")).toBeNull()
+        expect(await db.kvGet("k")).toBe(1)
+      })
+
+      test("% and _ patterns match the same rows everywhere, and many % stay fast", async () => {
+        const db = await fresh()
+        for (const name of ["abc", "aXc", "abbc", "ABC", "ac", "abcd"]) await db.set("custom", name, "1", 1)
+        const names = async (name: string) => (await db.find({ name })).map((r) => r.name).sort()
+        expect(await names("a_c%")).toEqual(["ABC", "aXc", "abc", "abcd"])
+        expect(await names("%b%c")).toEqual(["ABC", "abbc", "abc"])
+        expect(await names("a%b%b%c")).toEqual(["abbc"])
+        await db.set("custom", "long", "1", "a".repeat(120))
+        const start = performance.now()
+        expect(await db.find({ value: "%a%a%a%a%a%b" })).toEqual([])
+        expect(performance.now() - start).toBeLessThan(1000)
       })
     })
   })
@@ -532,7 +555,6 @@ describe("sqlite only", () => {
     })
     expect(db.has("custom", "outer", "1")).toBe(true)
     expect(db.has("custom", "inner", "1")).toBe(false)
-    expect(() => db.transaction(async () => {})).toThrow("must be synchronous")
   })
 
   test("rank queries use the index", () => {
@@ -591,7 +613,7 @@ describe("review fixes", () => {
       },
     }) as SqliteBackend
     const { exec } = withBackend(slow)
-    const results = await Promise.all(Array.from({ length: 10 }, () => exec("$globalCooldown[daily;1d;blocked]passed")))
+    const results = await Promise.all(Array.from({ length: 10 }, () => exec("$cooldown[daily;1d;blocked]passed")))
     expect(results.filter((r) => r === "passed")).toHaveLength(1)
     expect(results.filter((r) => r === "blocked")).toHaveLength(9)
   })
@@ -634,7 +656,7 @@ describe("sandbox tenants", () => {
     expect(await exec("$userLeaderboard[score]", "g1")).toBe("1. u1 ~ 5")
     expect(await exec("$searchDB[score]", "g1")).toContain('"value":5')
     expect(await exec("$searchDB[score]", "g1")).not.toContain('"value":9')
-    await exec("$wipeDB", "g1")
+    await withTenant({ guild: "g1" }, () => db.wipe())
     expect(await exec("$getUserVar[score;;none]|$getMemberVar[lvl;;;none]", "g2")).toBe("9|2")
     expect((await db.find()).length).toBe(2)
   })
@@ -646,34 +668,73 @@ describe("sandbox tenants", () => {
     expect(() => compile("$dbImport[{}]", client.registry, client.compileOptions)).toThrow()
   })
 
+  test("$wipeDB is refused, so the bot's own data in the guild stays", async () => {
+    const { db, exec, client } = tenantSetup()
+    await db.set("member", "lvl", "u1", 3, "g1")
+    for (const name of ["$wipeDB", "$clearDB", "$deleteDB"])
+      expect(() => compile(name, client.registry, client.compileOptions)).toThrow(/sandbox/)
+    expect(await exec("$getMemberVar[lvl]", "g1")).toBe("3")
+  })
+
   test("cooldowns are per tenant", async () => {
     const { exec } = tenantSetup()
-    expect(await exec("$userCooldown[daily;1d;wait]ok", "g1")).toBe("ok")
-    expect(await exec("$userCooldown[daily;1d;wait]ok", "g1")).toBe("wait")
-    expect(await exec("$userCooldown[daily;1d;wait]ok", "g2")).toBe("ok")
+    expect(await exec("$cooldown[daily;1d;wait]ok", "g1")).toBe("ok")
+    expect(await exec("$cooldown[daily;1d;wait]ok", "g1")).toBe("wait")
+    expect(await exec("$cooldown[daily;1d;wait]ok", "g2")).toBe("ok")
   })
 })
 
 describe("$dbTransaction on SQLite", () => {
-  test("async code is refused and nothing it does afterwards is written", async () => {
+  test("async code commits or rolls back as a whole, and writes from outside wait for it", async () => {
     const db = new DefeatDB({ path: ":memory:" })
     opened.push(db)
-    let late: unknown
+    const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms))
+    const outside = sleep(2).then(() => db.set("global", "o", "", 1))
+    let seen: unknown = "unset"
+    await db.transaction(async () => {
+      db.set("global", "a", "", 1)
+      await sleep(10)
+      seen = db.get("global", "o")
+      db.set("global", "b", "", 2)
+    })
+    await outside
+    expect(seen).toBe(null)
+    expect([db.get("global", "a"), db.get("global", "b"), db.get("global", "o")]).toEqual([1, 2, 1])
     await fails(() =>
       db.transaction(async () => {
-        await db.set("global", "a", "", 1)
-        await new Promise((r) => setTimeout(r, 5))
-        try {
-          await db.set("global", "b", "", 2)
-        } catch (e) {
-          late = e
-        }
+        db.set("global", "c", "", 1)
+        await sleep(5)
+        db.set("global", "d", "", 1)
+        throw new Error("no")
       }),
-    ).toThrow(/synchronous/)
-    await new Promise((r) => setTimeout(r, 20))
-    expect(await db.get("global", "a")).toBe(null)
-    expect(await db.get("global", "b")).toBe(null)
-    expect(String(late)).toContain("rolled back")
+    ).toThrow("no")
+    expect([db.get("global", "c"), db.get("global", "d")]).toEqual([null, null])
+    expect(db.increment("user", "n", "a")).toBe(1)
+  })
+
+  test("$dbTransaction with asynchronous functions runs, and stops at the run's time limit", async () => {
+    const ext = defeatDB({ path: ":memory:" })
+    opened.push(ext.db)
+    const client = new DefeatClient({
+      token: "t",
+      extensions: [ext],
+      sandbox: true,
+      timeout: 100,
+      functions: [defineFunction({ name: "$hang", run: () => new Promise<void>(() => {}) })],
+    })
+    const message = { ...MSG, guild_id: "g1" }
+    const exec = (code: string) =>
+      client.runScript(compile(code, client.registry, client.compileOptions), {
+        client,
+        container: new Container(),
+        message,
+        event: message,
+        args: [],
+      })
+    expect(await exec("$dbTransaction[$setVar[a;x;1]$wait[5ms]$setVar[b;x;2]]$getVar[b;x]")).toBe("2")
+    await fails(() => exec("$dbTransaction[$setVar[c;x;1]$hang]")).toThrow(/time limit/)
+    expect(await exec("$getVar[a;x]|$getVar[c;x;none]")).toBe("1|none")
+    client.destroy()
   })
 
   test("events of a committed transaction fire once, a rolled back one fires none", async () => {
@@ -709,7 +770,7 @@ describe("transactions: what outlives them", () => {
     const pool = { ...handle("pool"), reserve: async () => conn, close: async () => {} }
     const backend = Object.assign(Object.create(SqlBackend.prototype), {
       tx: new AsyncLocalStorage(),
-      ready: Promise.resolve(pool),
+      connection: () => Promise.resolve(pool),
       mysql: true,
       savepoints: 0,
       upsertKv: "INSERT kv",
@@ -810,7 +871,7 @@ describe("second review", () => {
     const pool = { ...handle("pool"), reserve: async () => conn, close: async () => {} }
     const backend = Object.assign(Object.create(SqlBackend.prototype), {
       tx: new AsyncLocalStorage(),
-      ready: Promise.resolve(pool),
+      connection: () => Promise.resolve(pool),
       mysql: false,
       savepoints: 0,
       upsertVar: "INSERT vars",
@@ -1049,7 +1110,7 @@ describe("third review", () => {
     const pool = { ...handle("pool"), reserve: async () => conn, close: async () => {} }
     const backend = Object.assign(Object.create(SqlBackend.prototype), {
       tx: new AsyncLocalStorage(),
-      ready: Promise.resolve(pool),
+      connection: () => Promise.resolve(pool),
       mysql,
       savepoints: 0,
       upsertVar: "INSERT vars",
@@ -1082,11 +1143,12 @@ describe("third review", () => {
     const backend = Object.assign(Object.create(MongoBackend.prototype), {
       transactions,
       tx: new AsyncLocalStorage(),
-      ready: Promise.resolve({
-        client: { startSession: () => session, close: async () => {} },
-        vars: collection,
-        kv: collection,
-      }),
+      connection: () =>
+        Promise.resolve({
+          client: { startSession: () => session, close: async () => {} },
+          vars: collection,
+          kv: collection,
+        }),
     }) as MongoBackend
     const db = new DefeatDB({ backend })
     opened.push(db)
@@ -1314,12 +1376,11 @@ describe("third review", () => {
       return { db: ext.db, client, exec }
     }
 
-    test("variables and cooldowns of a guild stay within its key limit", async () => {
+    test("variables of a guild stay within its key limit", async () => {
       const { exec, client } = await quotaSetup({ storeKeys: 3 })
-      await exec("$setUserVar[a;1]$setVar[b;x;1]$userCooldown[daily;1d]", "g1")
+      await exec("$setUserVar[a;1]$setVar[b;x;1]$setGuildVar[g;1]", "g1")
       await fails(() => exec("$setGlobalVar[c;1]", "g1")).toThrow(/sandbox quota/)
       await fails(() => exec("$incrementVar[user;n]", "g1")).toThrow(/sandbox quota/)
-      await fails(() => exec("$guildCooldown[raid;1d]", "g1")).toThrow(/sandbox quota/)
       expect(await exec("$setUserVar[a;2]$getUserVar[a]", "g1")).toBe("2")
       expect(await exec("$setGlobalVar[c;1]$getGlobalVar[c]", "g2")).toBe("1")
       expect(await exec("$deleteVar[b;x]$setGlobalVar[c;1]$getGlobalVar[c]", "g1")).toBe("true1")
@@ -1354,5 +1415,152 @@ describe("third review", () => {
       expect(results.filter((r) => r.status === "fulfilled")).toHaveLength(3)
       expect((await db.find()).length).toBe(3)
     })
+  })
+})
+
+describe("fourth review", () => {
+  test("overrides lists exactly the core functions the extension replaces", () => {
+    const ext = defeatDB({ path: ":memory:" })
+    opened.push(ext.db)
+    const core = new DefeatClient({ token: "t" }).registry
+    const names = (ext.functions ?? []).flatMap((f) => ("functions" in f ? f.functions : [f])).map((f) => f.name)
+    const overrides = (ext as { overrides?: string[] }).overrides ?? []
+    expect([...overrides].sort()).toEqual(names.filter((n) => core.get(n)).sort())
+    expect(overrides).toContain("$setUserVar")
+  })
+
+  test("a write reads the old value only when a command listens for variable events", async () => {
+    const reads = async (commands: Command[]) => {
+      const ext = defeatDB({ path: ":memory:" })
+      opened.push(ext.db)
+      const backend = ext.db.backend as SqliteBackend
+      const row = backend.row.bind(backend)
+      let n = 0
+      backend.row = (...a) => {
+        n++
+        return row(...a)
+      }
+      await ext.setup?.(new DefeatClient({ token: "t", extensions: [ext], commands }))
+      ext.db.set("user", "x", "u", 1)
+      ext.db.delete("user", "x", "u")
+      return n
+    }
+    expect(await reads([])).toBe(0)
+    expect(await reads([{ type: "variableDelete", code: "" }])).toBe(2)
+  })
+
+  test("a delete that removed nothing fires no event", () => {
+    const db = new DefeatDB({ path: ":memory:" })
+    opened.push(db)
+    const events: string[] = []
+    db.listeners.add((e) => events.push(e))
+    db.set("global", "x", "", 1)
+    events.length = 0
+    const backend = db.backend as SqliteBackend
+    const remove = backend.remove.bind(backend)
+    backend.remove = (key, now) => {
+      remove(key, now)
+      return remove(key, now)
+    }
+    expect(db.delete("global", "x")).toBe(false)
+    expect(events).toEqual([])
+  })
+
+  test("the store is plain key-value: var: keys are not variables", () => {
+    const db = new DefeatDB({ path: ":memory:", variables: { coins: 100 } })
+    opened.push(db)
+    expect(db.store.get("var:user:u1:coins")).toBeUndefined()
+    db.store.set("var:user:u1:coins", 5)
+    expect(db.get("user", "coins", "u1")).toBe(100)
+    expect(db.store.list("var:")).toEqual([["var:user:u1:coins", 5]])
+  })
+
+  test("the TTL sweep finds expired rows through an index on expires", () => {
+    const driver = new Database(":memory:", { strict: true })
+    const swept: string[] = []
+    const prepare = driver.prepare.bind(driver)
+    const backend = new SqliteBackend(
+      Object.assign(driver, {
+        prepare: (sql: string) => {
+          if (sql.startsWith("DELETE")) swept.push(sql)
+          return prepare(sql)
+        },
+      }) as never,
+    )
+    backend.sweep(Date.now())
+    expect(swept).toHaveLength(2)
+    for (const sql of swept) {
+      const plan = prepare(`EXPLAIN QUERY PLAN ${sql}`).all(1) as { detail: string }[]
+      expect(plan.map((p) => p.detail).join(" ")).toMatch(/USING (COVERING )?INDEX (vars|kv)_expires/)
+    }
+    backend.close()
+  })
+
+  test("MySQL: a name, ID or key longer than its column is refused before anything is written", async () => {
+    const log: string[] = []
+    const pool = {
+      query: async (sql: string) => {
+        log.push(sql)
+        return { rows: [], count: 1 }
+      },
+      reserve: async () => ({ ...pool, release: () => {} }),
+      close: async () => {},
+    }
+    const backend = Object.assign(Object.create(SqlBackend.prototype), {
+      tx: new AsyncLocalStorage(),
+      connection: () => Promise.resolve(pool),
+      mysql: true,
+      savepoints: 0,
+      upsertVar: "INSERT vars",
+      upsertKv: "INSERT kv",
+    }) as SqlBackend
+    const row = (name: string, id = "1") => ({
+      type: "custom" as const,
+      name,
+      guild: "",
+      id,
+      value: 1,
+      kind: 0,
+      expires: 0,
+    })
+    await fails(() => backend.put(row("n".repeat(256)))).toThrow(/name of at most 255/)
+    await fails(() => backend.increment(["custom", "n", "", "i".repeat(256)], 1, 1, 0)).toThrow(/id of at most 255/)
+    await fails(() => backend.kvPut({ key: "k".repeat(513), value: 1, kind: 0, expires: 0 })).toThrow(/at most 512/)
+    expect(log).toEqual([])
+    await backend.put(row("\u{1F600}".repeat(255)))
+    expect(log).toEqual(["INSERT vars"])
+  })
+
+  test("Redis: a wipe is one atomic script", async () => {
+    const sent: string[][] = []
+    const backend = Object.assign(new RedisBackend("redis://127.0.0.1:1") as never, {
+      connection: () =>
+        Promise.resolve({
+          send: async (args: string[]) => {
+            sent.push(args)
+            return 0
+          },
+          close: async () => {},
+        }),
+    }) as RedisBackend
+    await backend.wipe()
+    expect(sent.map((a) => a[0])).toEqual(["EVAL"])
+    expect(sent[0]?.at(-1)).toBe("defeatdb:*")
+    await backend.close()
+  })
+
+  test("libSQL: a database that cannot be opened at startup is opened by a later call", async () => {
+    const dir = join(mkdtempSync(join(tmpdir(), "defeatdb-late-")), "later")
+    const db = new DefeatDB({ url: `file:${join(dir, "test.db").replaceAll("\\", "/")}` })
+    opened.push(db)
+    await fails(() => db.set("global", "a", "", 1)).toThrow()
+    mkdirSync(dir)
+    setSystemTime(new Date(Date.now() + 60_000))
+    try {
+      await db.set("global", "a", "", 1)
+    } finally {
+      setSystemTime()
+    }
+    expect(await db.get("global", "a")).toBe(1)
   })
 })

@@ -1,5 +1,23 @@
 # Changelog
 
+## 1.3.0
+
+- **Breaking:** DefeatDB's own cooldown functions are gone, so core's are used: `$userCooldown`, `$guildCooldown`, `$channelCooldown`, `$memberCooldown`, their `$get...CooldownTime` and `$delete...Cooldown`, and `$globalCooldown`, `$getGlobalCooldownTime`, `$deleteGlobalCooldown`. Core keeps their state in the store DefeatDB provides, so they still survive restarts. Scripts written for DefeatDB's `[name;duration;code?;id?]` signature must move to core's, which takes the IDs first and keys each cooldown by command; cooldowns running when you upgrade start over. For example `$userCooldown[daily;1d;Wait $get[cooldown]ms]` becomes `$userCooldown[$authorID;1d;Wait $get[cooldown]ms]`, `$memberCooldown[rob;2h]` becomes `$memberCooldown[$guildID;$authorID;2h]`, and `$globalCooldown[event;1h]` becomes `$cooldown[event;1h]`.
+- The extension lists the core functions it replaces (`$setUserVar`, `$getUserVar`, `$deleteUserVar` and the same for Guild and Global) in `overrides`, for DefeatScript's check of extensions that replace core functions.
+- `db.store` is plain key-value: a `var:` key no longer reads or writes a variable (it returned the declared default and was missing from `list`). Use `db.get` and `db.set` for variables.
+- `$dbImport[json;true]` checks every record before it clears anything: an invalid backup no longer empties a Redis, Deno KV or standalone MongoDB database.
+- A database that cannot be reached when the bot starts is connected to by a later call (tried again after 0.5 s, then twice as long each time, up to 30 s), instead of failing until a restart. SQL, MongoDB, Redis and Deno KV.
+- Writes read the previous value only when a command listens for `variableCreate`, `variableUpdate` or `variableDelete` (or a JavaScript listener is added), and a delete that removed nothing fires no `variableDelete`.
+- `$wipeDB` (and `$deleteDB`, `$clearDB`) is an admin function: refused under `sandbox`, where it deleted what the bot's own JavaScript wrote in the guild.
+- `$dbTransaction` stops at its run's time limit (the client's `timeout`, 60 s under `sandbox`) and rolls back, so a script cannot hold a connection longer.
+- `$dbTransaction` code may be asynchronous on SQLite too: while it runs, writes from outside it wait.
+- `%` patterns in `$searchDB` and `$deleteRecords` match in time proportional to the text times the pattern on MongoDB, Redis and Deno KV, however many `%` they hold (a pattern with many `%` could block the bot or the server).
+- The TTL sweep uses an index on `expires` (created on start on existing databases) instead of scanning the table: SQLite, PostgreSQL, MySQL, MariaDB, libSQL and MongoDB.
+- MySQL and MariaDB: a name or ID over 255 characters, a guild ID over 64 or a key over 512 is refused with an error before anything is written, instead of failing on the server or being cut short.
+- Redis: `$wipeDB` is one script, so it deletes everything at once.
+- `node:sqlite` (or `bun:sqlite`) is loaded only when a SQLite database is opened, so a bot on another database no longer loads it, nor sees Node's experimental warning.
+- README: the sandbox quota is counted per process; `$deleteRecords` on Redis and Deno KV, and `$wipeDB` on Deno KV, are not atomic.
+
 ## 1.2.1
 
 - Errors for a missing ID read "needs an ID" (was "needs a ID").

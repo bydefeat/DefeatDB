@@ -63,7 +63,9 @@ export type DBEvent = "variableCreate" | "variableUpdate" | "variableDelete"
 export const DB_EVENTS: DBEvent[] = ["variableCreate", "variableUpdate", "variableDelete"]
 export type DBRecord = { type: VarType; name: string; id: string; guildId: string; value: Value; expires: number }
 export type Change = Omit<DBRecord, "expires">
-export type Listener = (event: DBEvent, data: Change, old?: Change, tenant?: Tenant) => void
+export type Listener = ((event: DBEvent, data: Change, old?: Change, tenant?: Tenant) => void) & {
+  active?: () => boolean
+}
 export type Backup = {
   version: 1
   vars: (DBRecord & { bigint?: true })[]
@@ -127,7 +129,6 @@ const keyOf = (tenant: Tenant): string => {
   const dm = (tenant as Tenant & { dm?: string }).dm
   return tenant.guild ?? (dm ? `dm-${dm}` : "dm")
 }
-const VAR_KEY = /^var:(user|guild|global):([^:]*):([\s\S]*)$/
 const whole = (n: number) => Math.min(Number.MAX_SAFE_INTEGER, Math.max(0, Math.trunc(n) || 0))
 const time = (t: number) => Math.max(-Number.MAX_SAFE_INTEGER, Math.min(Number.MAX_SAFE_INTEGER, Math.round(t) || 0))
 const expiry = (ttl: number, now = Date.now()) => (ttl > 0 ? time(now + ttl) : 0)
@@ -441,12 +442,17 @@ export class DefeatDB {
     return this.backend.row([type, name, guild, id], Date.now())
   }
 
+  private get watched(): boolean {
+    for (const l of this.listeners) if (l.active?.() ?? true) return true
+    return false
+  }
+
   private old(type: VarType, name: string, id: string, guild: string): MaybePromise<Row | undefined> {
-    return this.listeners.size || this.quota() ? this.row(type, name, id, guild) : undefined
+    return this.watched || this.quota() ? this.row(type, name, id, guild) : undefined
   }
 
   private changed(type: VarType, name: string, id: string, guild: string, value: Value, old?: Row): void {
-    if (!this.listeners.size) return
+    if (!this.watched) return
     const data: Change = { type, name, id, guildId: guild, value }
     if (old) this.emit("variableUpdate", data, { ...data, value: decode(old.value, old.kind) })
     else this.emit("variableCreate", data)
@@ -488,9 +494,9 @@ export class DefeatDB {
     return then(this.old(type, name, id, guild), (old) => {
       this.writable()
       return then(this.backend.remove([type, name, guild, id], Date.now()), (gone) => {
-        if (old) {
+        if (old && gone) {
           const value = decode(old.value, old.kind)
-          if (gone && this.quota()) this.used(-1, -rowSize(type, name, id, value))
+          if (this.quota()) this.used(-1, -rowSize(type, name, id, value))
           this.emit("variableDelete", { type, name, id, guildId: guild, value })
         }
         return gone
@@ -602,7 +608,7 @@ export class DefeatDB {
 
   deleteWhere(filter: Filter = {}): MaybePromise<number> {
     this.writable()
-    if (!this.listeners.size && !currentTenant()) return this.backend.deleteWhere(filter, Date.now())
+    if (!this.watched && !currentTenant()) return this.backend.deleteWhere(filter, Date.now())
     return this.transaction(() =>
       then(this.find(filter), (records) => {
         let n = 0
@@ -676,22 +682,9 @@ export class DefeatDB {
   }
 
   readonly store: Store = {
-    get: (key) => {
-      const m = VAR_KEY.exec(key)
-      return m
-        ? then(this.get(m[1] as VarType, m[3] as string, m[1] === "global" ? "" : m[2]), (v) => v ?? undefined)
-        : this.kvGet(key, false)
-    },
-    set: (key, value, ttl) => {
-      const m = VAR_KEY.exec(key)
-      return m
-        ? this.set(m[1] as VarType, m[3] as string, m[1] === "global" ? "" : (m[2] as string), value, "", ttl)
-        : this.kvSet(key, value, ttl, false)
-    },
-    delete: (key) => {
-      const m = VAR_KEY.exec(key)
-      return m ? this.delete(m[1] as VarType, m[3] as string, m[1] === "global" ? "" : m[2]) : this.kvDelete(key, false)
-    },
+    get: (key) => this.kvGet(key, false),
+    set: (key, value, ttl) => this.kvSet(key, value, ttl, false),
+    delete: (key) => this.kvDelete(key, false),
     list: (prefix) => this.kvList(prefix, false),
   }
 
@@ -712,39 +705,33 @@ export class DefeatDB {
     if (!isObject(backup) || backup.version !== 1 || !Array.isArray(backup.vars) || !Array.isArray(backup.kv))
       throw new DefeatError("Invalid DefeatDB backup")
     const str = (v: unknown) => typeof v === "string"
+    const vars = backup.vars.map((r): Row => {
+      if (
+        !isObject(r) ||
+        !VAR_TYPES.includes(r.type) ||
+        !str(r.name) ||
+        !str(r.id) ||
+        !str(r.guildId) ||
+        r.value === undefined
+      )
+        throw new DefeatError(`Invalid backup record ${JSON.stringify(r)}`)
+      const [value, kind] = encode(restored(r))
+      return { type: r.type, name: r.name, guild: r.guildId, id: r.id, value, kind, expires: time(Number(r.expires)) }
+    })
+    const kv = backup.kv.map((r): KvRow => {
+      if (!isObject(r) || !str(r.key) || r.value === undefined)
+        throw new DefeatError(`Invalid backup entry ${JSON.stringify(r)}`)
+      const [value, kind] = encode(restored(r))
+      return { key: r.key, value, kind, expires: time(Number(r.expires)) }
+    })
     return this.transaction(() =>
       then(clear ? this.wipe() : undefined, () =>
         then(
-          seq(backup.vars, (r) => {
-            if (
-              !isObject(r) ||
-              !VAR_TYPES.includes(r.type) ||
-              !str(r.name) ||
-              !str(r.id) ||
-              !str(r.guildId) ||
-              r.value === undefined
-            )
-              throw new DefeatError(`Invalid backup record ${JSON.stringify(r)}`)
-            const [value, kind] = encode(restored(r))
-            return this.backend.put({
-              type: r.type,
-              name: r.name,
-              guild: r.guildId,
-              id: r.id,
-              value,
-              kind,
-              expires: time(Number(r.expires)),
-            })
-          }),
+          seq(vars, (r) => this.backend.put(r)),
           () =>
             then(
-              seq(backup.kv, (r) => {
-                if (!isObject(r) || !str(r.key) || r.value === undefined)
-                  throw new DefeatError(`Invalid backup entry ${JSON.stringify(r)}`)
-                const [value, kind] = encode(restored(r))
-                return this.backend.kvPut({ key: r.key, value, kind, expires: time(Number(r.expires)) })
-              }),
-              () => backup.vars.length + backup.kv.length,
+              seq(kv, (r) => this.backend.kvPut(r)),
+              () => vars.length + kv.length,
             ),
         ),
       ),
@@ -793,6 +780,18 @@ const target = (ctx: Ctx, type: VarType, fn: string, id?: string, guild?: string
     default:
       return [required("an ID"), ""]
   }
+}
+
+const limited = <T>(r: MaybePromise<T>, ms: number): MaybePromise<T> => {
+  if (!(r instanceof Promise) || ms === Number.POSITIVE_INFINITY) return r
+  let timer: ReturnType<typeof setTimeout> | undefined
+  const late = new Promise<never>((_, reject) => {
+    timer = setTimeout(
+      () => reject(new DefeatError("$dbTransaction ran past the time limit of its run, so it was rolled back")),
+      Math.max(0, ms),
+    )
+  })
+  return Promise.race([r, late]).finally(() => clearTimeout(timer))
 }
 
 const returned = (r: Result): Result => (r instanceof Signal && r.type === "return" ? r.value : r)
@@ -992,63 +991,6 @@ export function functions(db: DefeatDB): FunctionDef[] {
       },
     })
 
-  const locks = new Map<string, Promise<unknown>>()
-  const exclusive = <T>(key: string, fn: () => T | Promise<T>): T | Promise<T> => {
-    const prev = locks.get(key)
-    const result = prev ? prev.then(fn, fn) : fn()
-    if (!(result instanceof Promise)) return result
-    const tail = result.then(
-      () => {},
-      () => {},
-    )
-    locks.set(key, tail)
-    tail.then(() => locks.get(key) === tail && locks.delete(key))
-    return result
-  }
-
-  const cooldowns = (label: string, type: VarType, extra: Arg[]): FunctionDef[] => {
-    const lower = label.toLowerCase()
-    const key = (ctx: Ctx, fn: string, name: string, rest: unknown[]) => {
-      if (type === "global") return `cd:${name}_global`
-      const [id, guild] = target(ctx, type, fn, rest[0] as string, rest[1] as string)
-      return `cd:${[name, lower, ...(type === "member" ? [guild, id] : [id])].join("_")}`
-    }
-    const left = (k: string) => then(db.kvGet(k), (v) => Math.max(0, Number(v ?? 0) - Date.now()))
-    const claim = (k: string, ms: () => number) =>
-      exclusive(k, () =>
-        then(left(k), (remaining) => (remaining > 0 ? remaining : then(db.kvSet(k, Date.now() + ms(), ms()), () => 0))),
-      )
-    return [
-      defineFunction({
-        name: `$${lower}Cooldown`,
-        args: [arg.string(), arg.string(), arg.lazy().optional(), ...extra],
-        run: (ctx, name, time, code, ...rest): Result | Promise<Result> => {
-          const k = key(ctx, `$${lower}Cooldown`, name, rest)
-          const ms = parseDuration(time)
-          return then(
-            claim(k, () => ms),
-            (remaining) => {
-              if (remaining <= 0) return null
-              if (!code) return new Signal("stop")
-              ctx.scope.set("cooldown", remaining)
-              return then(code(), (r) => (r instanceof Signal ? r : new Signal("return", stringify(r))))
-            },
-          )
-        },
-      }),
-      defineFunction({
-        name: `$get${label}CooldownTime`,
-        args: [arg.string(), ...extra],
-        run: (ctx, name, ...rest) => left(key(ctx, `$get${label}CooldownTime`, name, rest)),
-      }),
-      defineFunction({
-        name: `$delete${label}Cooldown`,
-        args: [arg.string(), ...extra],
-        run: (ctx, name, ...rest) => db.kvDelete(key(ctx, `$delete${label}Cooldown`, name, rest)),
-      }),
-    ]
-  }
-
   return [
     ...scoped("User", "user", [opt()]),
     ...scoped("Guild", "guild", [opt()]),
@@ -1128,11 +1070,6 @@ export function functions(db: DefeatDB): FunctionDef[] {
     ...board("Member", "member", true),
     ...board("Channel", "channel", true),
     ...board("Guild", "guild", false, "Server"),
-    ...cooldowns("Global", "global", []),
-    ...cooldowns("User", "user", [opt()]),
-    ...cooldowns("Guild", "guild", [opt()]),
-    ...cooldowns("Channel", "channel", [opt()]),
-    ...cooldowns("Member", "member", [opt(), opt()]),
     changeField("$data", "event"),
     changeField("$newData", "event"),
     changeField("$oldData", "old"),
@@ -1172,11 +1109,11 @@ export function functions(db: DefeatDB): FunctionDef[] {
       "$deleteVars",
       "$deleteVariables",
     ),
-    ...alias(defineFunction({ name: "$wipeDB", run: () => db.wipe() }), "$deleteDB", "$clearDB"),
+    ...alias(defineFunction({ name: "$wipeDB", tier: "admin", run: () => db.wipe() }), "$deleteDB", "$clearDB"),
     defineFunction({
       name: "$dbTransaction",
       args: [arg.lazy()],
-      run: (_ctx, code) => db.transaction(() => code()),
+      run: (ctx, code) => db.transaction(() => limited(code(), ctx.remaining())),
     }),
     defineFunction({ name: "$dbExport", tier: "admin", run: () => db.export() as unknown as Value }),
     defineFunction({
@@ -1196,28 +1133,33 @@ export function functions(db: DefeatDB): FunctionDef[] {
   ]
 }
 
+const OVERRIDES = ["Global", "User", "Guild"].flatMap((scope) =>
+  ["set", "get", "delete"].map((op) => `$${op}${scope}Var`),
+)
+
 export function defeatDB(options: DefeatDBOptions = {}): Extension & { db: DefeatDB } {
   const db = new DefeatDB(options)
-  return {
-    db,
-    ...defineExtension({
-      name: "@bydefeat/defeat.db",
-      functions: functions(db),
-      events: DB_EVENTS,
-      store: db.store,
-      setup(client: DefeatClient) {
-        db.onError = (error) => client.report(error)
-        if (client.options.sandbox) db.limits = client.quotas.limits
-        db.listeners.add((event, data, old, tenant) => {
-          if (client.options.sandbox && !tenant) {
-            if (!data.guildId) return
-            tenant = { guild: data.guildId }
-          }
-          client.emit(event, { event: data, old, tenant })
-        })
-      },
-    }),
+  const extension: Extension & { overrides: string[] } = {
+    name: "@bydefeat/defeat.db",
+    functions: functions(db),
+    overrides: OVERRIDES,
+    events: DB_EVENTS,
+    store: db.store,
+    setup(client: DefeatClient) {
+      db.onError = (error) => client.report(error)
+      if (client.options.sandbox) db.limits = client.quotas.limits
+      const forward: Listener = (event, data, old, tenant) => {
+        if (client.options.sandbox && !tenant) {
+          if (!data.guildId) return
+          tenant = { guild: data.guildId }
+        }
+        client.emit(event, { event: data, old, tenant })
+      }
+      forward.active = () => client.commands.some((c) => (DB_EVENTS as string[]).includes(c.type))
+      db.listeners.add(forward)
+    },
   }
+  return { db, ...defineExtension(extension) }
 }
 
 export const definitions = (): Extension => {

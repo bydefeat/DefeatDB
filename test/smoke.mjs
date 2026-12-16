@@ -5,6 +5,12 @@ import { join } from "node:path"
 import { Container, compile, DefeatClient, run } from "@bydefeat/defeatscript"
 import { defeatDB } from "../dist/index.js"
 
+if (!globalThis.Deno)
+  assert.deepEqual(
+    process.moduleLoadList.filter((m) => m.includes("sqlite")),
+    [],
+  )
+
 const targets = [
   ["sqlite", { path: ":memory:" }],
   ["postgres", process.env.DEFEATDB_PG_URL && { url: process.env.DEFEATDB_PG_URL }],

@@ -1,4 +1,5 @@
 import { AsyncLocalStorage } from "node:async_hooks"
+import { createRequire } from "node:module"
 import { DefeatError, type MaybePromise } from "@bydefeat/defeatscript"
 import type { ClientSession, Collection, MongoClient } from "mongodb"
 import type { Filter, VarType } from "./index"
@@ -58,19 +59,47 @@ export interface Backend {
 
 export type TxOutcome = { rolledBack?: boolean }
 
-const sqlite = ("Bun" in globalThis ? await import("bun:sqlite") : await import("node:sqlite")) as unknown as {
-  Database?: new (path: string, o: object) => Driver
-  DatabaseSync?: new (path: string) => Driver
+let sqlite:
+  | {
+      Database?: new (path: string, o: object) => Driver
+      DatabaseSync?: new (path: string) => Driver
+    }
+  | undefined
+
+export const openSqlite = (path: string): Driver => {
+  sqlite ??= createRequire(import.meta.url)("Bun" in globalThis ? "bun:sqlite" : "node:sqlite")
+  const m = sqlite as NonNullable<typeof sqlite>
+  return m.Database
+    ? new m.Database(path, { create: true, strict: true })
+    : new (m.DatabaseSync as new (path: string) => Driver)(path)
 }
 
-export const openSqlite = (path: string): Driver =>
-  sqlite.Database
-    ? new sqlite.Database(path, { create: true, strict: true })
-    : new (sqlite.DatabaseSync as new (path: string) => Driver)(path)
+const reconnecting = <T>(open: () => Promise<T>): ((retry?: boolean) => Promise<T>) => {
+  let current: Promise<T> | undefined
+  let retryAt = 0
+  let wait = 500
+  return (retry = true) => {
+    if (current && !(retry && retryAt && Date.now() >= retryAt)) return current
+    retryAt = 0
+    const attempt = open()
+    current = attempt
+    attempt.then(
+      () => {
+        wait = 500
+      },
+      () => {
+        retryAt = Date.now() + wait
+        wait = Math.min(wait * 2, 30_000)
+      },
+    )
+    return attempt
+  }
+}
 
 const LIVE = "(expires = 0 OR expires > ?)"
 const KEY = "type = ? AND name = ? AND guild = ? AND id = ?"
 const EXPIRED = "expires != 0 AND expires <= ?"
+const SWEEP = "(expires < 0 OR (expires > 0 AND expires <= ?))"
 
 export const filterNumber = (v: string): number | undefined => {
   if (!/^-?(\d+(\.\d*)?|\.\d+)(e[+-]?\d+)?$/i.test(v)) return undefined
@@ -113,6 +142,9 @@ const UPSERT_KV =
 export class SqliteBackend implements Backend {
   private readonly statements = new Map<string, Statement>()
   private depth = 0
+  private readonly owner = new AsyncLocalStorage<object>()
+  private holder?: object
+  private gate?: Promise<void>
   readonly driver: Driver
 
   constructor(driver: Driver) {
@@ -127,10 +159,16 @@ export class SqliteBackend implements Backend {
         PRIMARY KEY (type, name, guild, id)
       ) WITHOUT ROWID;
       CREATE INDEX IF NOT EXISTS vars_rank ON vars (type, name, guild, value, id, expires);
+      CREATE INDEX IF NOT EXISTS vars_expires ON vars (expires);
       CREATE TABLE IF NOT EXISTS kv (
         key TEXT PRIMARY KEY, value NOT NULL, kind INTEGER NOT NULL, expires INTEGER NOT NULL
       ) WITHOUT ROWID;
+      CREATE INDEX IF NOT EXISTS kv_expires ON kv (expires);
     `)
+  }
+
+  private write<T>(f: () => T): MaybePromise<T> {
+    return !this.gate || this.owner.getStore() === this.holder ? f() : this.gate.then(() => this.write(f))
   }
 
   private sql(text: string): Statement {
@@ -146,15 +184,21 @@ export class SqliteBackend implements Backend {
     return (this.sql(`SELECT * FROM vars WHERE ${KEY} AND ${LIVE}`).get(...key, now) ?? undefined) as Row | undefined
   }
 
-  put(r: Row): void {
-    this.sql(UPSERT_VAR).run(r.type, r.name, r.guild, r.id, r.value, r.kind, r.expires)
+  put(r: Row): MaybePromise<void> {
+    return this.write(() => {
+      this.sql(UPSERT_VAR).run(r.type, r.name, r.guild, r.id, r.value, r.kind, r.expires)
+    })
   }
 
-  remove(key: Key, now: number): boolean {
-    return Number(this.sql(`DELETE FROM vars WHERE ${KEY} AND ${LIVE}`).run(...key, now).changes) > 0
+  remove(key: Key, now: number): MaybePromise<boolean> {
+    return this.write(() => Number(this.sql(`DELETE FROM vars WHERE ${KEY} AND ${LIVE}`).run(...key, now).changes) > 0)
   }
 
-  increment(key: Key, initial: number, amount: number, now: number): number | undefined {
+  increment(key: Key, initial: number, amount: number, now: number): MaybePromise<number | undefined> {
+    return this.write(() => this.add(key, initial, amount, now))
+  }
+
+  private add(key: Key, initial: number, amount: number, now: number): number | undefined {
     const r = this.sql(
       `INSERT INTO vars (type, name, guild, id, value, kind, expires) VALUES (?, ?, ?, ?, ?, 0, 0)
        ON CONFLICT DO UPDATE SET
@@ -167,9 +211,10 @@ export class SqliteBackend implements Backend {
     return r?.value
   }
 
-  expire(key: Key, expires: number, now: number): boolean {
-    return (
-      Number(this.sql(`UPDATE vars SET expires = ? WHERE ${KEY} AND ${LIVE}`).run(expires, ...key, now).changes) > 0
+  expire(key: Key, expires: number, now: number): MaybePromise<boolean> {
+    return this.write(
+      () =>
+        Number(this.sql(`UPDATE vars SET expires = ? WHERE ${KEY} AND ${LIVE}`).run(expires, ...key, now).changes) > 0,
     )
   }
 
@@ -201,25 +246,27 @@ export class SqliteBackend implements Backend {
     return this.sql(`SELECT * FROM vars WHERE ${cond} ORDER BY type, name, guild, id`).all(...params) as Row[]
   }
 
-  deleteWhere(filter: Filter, now: number): number {
+  deleteWhere(filter: Filter, now: number): MaybePromise<number> {
     const [cond, params] = where(filter, now, SQLITE_TEXT, SQLITE_NUM)
-    return Number(this.sql(`DELETE FROM vars WHERE ${cond}`).run(...params).changes)
+    return this.write(() => Number(this.sql(`DELETE FROM vars WHERE ${cond}`).run(...params).changes))
   }
 
-  wipe(): void {
-    this.driver.exec("DELETE FROM vars; DELETE FROM kv")
+  wipe(): MaybePromise<void> {
+    return this.write(() => this.driver.exec("DELETE FROM vars; DELETE FROM kv"))
   }
 
   kvGet(key: string, now: number): KvRow | undefined {
     return (this.sql(`SELECT * FROM kv WHERE key = ? AND ${LIVE}`).get(key, now) ?? undefined) as KvRow | undefined
   }
 
-  kvPut(r: KvRow): void {
-    this.sql(UPSERT_KV).run(r.key, r.value, r.kind, r.expires)
+  kvPut(r: KvRow): MaybePromise<void> {
+    return this.write(() => {
+      this.sql(UPSERT_KV).run(r.key, r.value, r.kind, r.expires)
+    })
   }
 
-  kvDelete(key: string): boolean {
-    return Number(this.sql("DELETE FROM kv WHERE key = ?").run(key).changes) > 0
+  kvDelete(key: string): MaybePromise<boolean> {
+    return this.write(() => Number(this.sql("DELETE FROM kv WHERE key = ?").run(key).changes) > 0)
   }
 
   kvList(prefix: string, now: number): KvRow[] {
@@ -230,32 +277,61 @@ export class SqliteBackend implements Backend {
     ) as KvRow[]
   }
 
-  sweep(now: number): void {
-    this.sql("DELETE FROM vars WHERE expires != 0 AND expires <= ?").run(now)
-    this.sql("DELETE FROM kv WHERE expires != 0 AND expires <= ?").run(now)
+  sweep(now: number): MaybePromise<void> {
+    return this.write(() => {
+      this.sql(`DELETE FROM vars WHERE ${SWEEP}`).run(now)
+      this.sql(`DELETE FROM kv WHERE ${SWEEP}`).run(now)
+    })
   }
 
-  transaction<T>(fn: () => MaybePromise<T>): T {
+  transaction<T>(fn: () => MaybePromise<T>, outcome: TxOutcome = {}): MaybePromise<T> {
+    if (this.gate && this.owner.getStore() !== this.holder) return this.gate.then(() => this.transaction(fn, outcome))
     const outer = this.depth === 0
     const name = `t${this.depth}`
-    this.driver.exec(outer ? "BEGIN IMMEDIATE" : `SAVEPOINT ${name}`)
-    this.depth++
-    try {
-      const result = fn()
-      if (result instanceof Promise) {
-        result.catch(() => {})
-        throw new DefeatError("Transaction code must be synchronous")
-      }
-      this.driver.exec(outer ? "COMMIT" : `RELEASE ${name}`)
-      return result
-    } catch (e) {
+    const undo = (e: unknown): never => {
       try {
         this.driver.exec(outer ? "ROLLBACK" : `ROLLBACK TO ${name}; RELEASE ${name}`)
       } catch {}
       throw e
-    } finally {
-      this.depth--
     }
+    const commit = <V>(v: V): V => {
+      try {
+        this.driver.exec(outer ? "COMMIT" : `RELEASE ${name}`)
+      } catch (e) {
+        undo(e)
+      }
+      return v
+    }
+    const holder = outer ? {} : this.holder
+    this.driver.exec(outer ? "BEGIN IMMEDIATE" : `SAVEPOINT ${name}`)
+    this.depth++
+    let result: MaybePromise<T>
+    try {
+      result = holder ? this.owner.run(holder, fn) : fn()
+    } catch (e) {
+      this.depth--
+      return undo(e)
+    }
+    if (!(result instanceof Promise) || !outer) {
+      this.depth--
+      commit(undefined)
+      if (!(result instanceof Promise)) return result
+      return result.catch((e) => {
+        outcome.rolledBack = false
+        throw e
+      })
+    }
+    let open!: () => void
+    this.gate = new Promise((r) => {
+      open = r
+    })
+    this.holder = holder
+    return result.then(commit, undo).finally(() => {
+      this.depth--
+      this.gate = undefined
+      this.holder = undefined
+      open()
+    })
   }
 
   close(): void {
@@ -386,10 +462,13 @@ const schema = (dialect: Dialect): string[] => {
   const text = mysql ? "LONGTEXT" : "TEXT"
   const tail = mysql ? " CHARACTER SET utf8mb4 COLLATE utf8mb4_bin" : ""
   const rank = "(type, name, guild, num, id)"
+  const index = (name: string, on: string) => `CREATE INDEX ${mysql ? "" : "IF NOT EXISTS "}${name} ON ${on}`
   return [
     `CREATE TABLE IF NOT EXISTS vars (type ${key(16)}, name ${key(255)}, guild ${key(64)}, id ${key(255)}, value ${text}, num DOUBLE PRECISION, kind INTEGER NOT NULL, expires BIGINT NOT NULL, PRIMARY KEY (type, name, guild, id)${mysql ? `, INDEX vars_rank ${rank}` : ""})${tail}`,
-    ...(mysql ? [] : [`CREATE INDEX IF NOT EXISTS vars_rank ON vars ${rank}`]),
+    ...(mysql ? [] : [index("vars_rank", `vars ${rank}`)]),
     `CREATE TABLE IF NOT EXISTS kv (k ${key(512)} PRIMARY KEY, value ${text}, num DOUBLE PRECISION, kind INTEGER NOT NULL, expires BIGINT NOT NULL)${tail}`,
+    index("vars_expires", "vars (expires)"),
+    index("kv_expires", "kv (expires)"),
   ]
 }
 
@@ -404,6 +483,13 @@ const upsert = (dialect: Dialect, mariadb: boolean, table: string, cols: string[
 }
 
 const split = (v: unknown): [unknown, unknown] => (typeof v === "number" ? [null, v] : [v, null])
+
+const MYSQL_KEYS: [string, number][] = [
+  ["type", 16],
+  ["name", 255],
+  ["guild", 64],
+  ["id", 255],
+]
 
 const fromSql = <T extends { value: unknown; kind: number; expires: number }>(r: Record<string, unknown>): T =>
   ({ ...r, value: r.num ?? r.value, kind: Number(r.kind), expires: Number(r.expires) }) as unknown as T
@@ -517,7 +603,7 @@ const turn = <T, R>(h: Held<T>, f: () => Promise<R>, timeout: number): Promise<R
 
 export class SqlBackend implements Backend {
   private readonly tx = new AsyncLocalStorage<Held<Conn>>()
-  private readonly ready: Promise<Pool>
+  private readonly connection: (retry?: boolean) => Promise<Pool>
   private upsertVar = ""
   private upsertKv = ""
   private readonly text: string
@@ -535,20 +621,44 @@ export class SqlBackend implements Backend {
       dialect === "sqlite"
         ? "COALESCE(value, CASE WHEN num = CAST(num AS INTEGER) THEN CAST(CAST(num AS INTEGER) AS TEXT) ELSE CAST(num AS TEXT) END)"
         : `COALESCE(value, CAST(num AS ${this.mysql ? "CHAR" : "TEXT"}))`
-    this.ready = connect(url.replace(/^mariadb:/, "mysql:"), dialect).then(async (pool) => {
-      if (this.mysql) this.mariadb = /mariadb/i.test(String((await pool.query("SELECT VERSION() AS v")).rows[0]?.v))
-      this.upsertVar = upsert(
-        dialect,
-        this.mariadb,
-        "vars",
-        ["type", "name", "guild", "id", "value", "num", "kind", "expires"],
-        ["type", "name", "guild", "id"],
-      )
-      this.upsertKv = upsert(dialect, this.mariadb, "kv", ["k", "value", "num", "kind", "expires"], ["k"])
-      for (const s of schema(dialect)) await pool.query(s)
+    this.connection = reconnecting(async () => {
+      const pool = await connect(url.replace(/^mariadb:/, "mysql:"), dialect)
+      try {
+        if (this.mysql) this.mariadb = /mariadb/i.test(String((await pool.query("SELECT VERSION() AS v")).rows[0]?.v))
+        this.upsertVar = upsert(
+          dialect,
+          this.mariadb,
+          "vars",
+          ["type", "name", "guild", "id", "value", "num", "kind", "expires"],
+          ["type", "name", "guild", "id"],
+        )
+        this.upsertKv = upsert(dialect, this.mariadb, "kv", ["k", "value", "num", "kind", "expires"], ["k"])
+        for (const s of schema(dialect))
+          await pool.query(s).catch((e: unknown) => {
+            if (!(this.mysql && /duplicate key name/i.test(String(e)))) throw e
+          })
+      } catch (e) {
+        await pool.close().catch(() => {})
+        throw e
+      }
       return pool
     })
-    this.ready.catch(() => {})
+    void this.connection()
+  }
+
+  private get ready(): Promise<Pool> {
+    return this.connection()
+  }
+
+  private fits(key: Key | string): void {
+    if (!this.mysql) return
+    const parts: [string, string, number][] =
+      typeof key === "string" ? [["key", key, 512]] : MYSQL_KEYS.map(([what, max], i) => [what, key[i] as string, max])
+    for (const [what, v, max] of parts)
+      if ([...v].length > max)
+        throw new DefeatError(
+          `MySQL and MariaDB keep a ${what} of at most ${max} characters, this one has ${[...v].length}: ${JSON.stringify(v.slice(0, 40))}...`,
+        )
   }
 
   private get timeout(): number {
@@ -591,6 +701,7 @@ export class SqlBackend implements Backend {
   }
 
   async put(r: Row): Promise<void> {
+    this.fits([r.type, r.name, r.guild, r.id])
     await this.ready
     await this.q(this.upsertVar, [r.type, r.name, r.guild, r.id, ...split(r.value), r.kind, r.expires])
   }
@@ -600,6 +711,7 @@ export class SqlBackend implements Backend {
   }
 
   async increment(key: Key, initial: number, amount: number, now: number): Promise<number | undefined> {
+    this.fits(key)
     const insert =
       "INSERT INTO vars (type, name, guild, id, value, num, kind, expires) VALUES (?, ?, ?, ?, NULL, ?, 0, 0)"
     const old = "vars.expires != 0 AND vars.expires <= ?"
@@ -681,6 +793,7 @@ export class SqlBackend implements Backend {
   }
 
   async kvPut(r: KvRow): Promise<void> {
+    this.fits(r.key)
     await this.ready
     await this.q(this.upsertKv, [r.key, ...split(r.value), r.kind, r.expires])
   }
@@ -700,8 +813,8 @@ export class SqlBackend implements Backend {
   }
 
   async sweep(now: number): Promise<void> {
-    await this.q(`DELETE FROM vars WHERE ${EXPIRED}`, [now])
-    await this.q(`DELETE FROM kv WHERE ${EXPIRED}`, [now])
+    await this.q(`DELETE FROM vars WHERE ${SWEEP}`, [now])
+    await this.q(`DELETE FROM kv WHERE ${SWEEP}`, [now])
   }
 
   async transaction<T>(fn: () => MaybePromise<T>, outcome: TxOutcome = {}): Promise<T> {
@@ -770,7 +883,7 @@ export class SqlBackend implements Backend {
   }
 
   async close(): Promise<void> {
-    const pool = await this.ready.catch(() => undefined)
+    const pool = await this.connection(false).catch(() => undefined)
     await pool?.close()
   }
 }
@@ -781,30 +894,48 @@ type KvDoc = { _id: string; value: unknown; kind: number; expires: number }
 const live = (now: number) => ({ $or: [{ expires: 0 }, { expires: { $gt: now } }] })
 const match = ([type, name, guild, id]: Key) => ({ type, name, guild, id })
 const escapeRegex = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")
-const like = (p: string) =>
-  new RegExp(`^${[...p].map((c) => (c === "%" ? ".*" : c === "_" ? "." : escapeRegex(c))).join("")}$`, "is")
+const like = (p: string) => {
+  const [head, ...rest] = p.split("%").map((s) => [...s].map((c) => (c === "_" ? "." : escapeRegex(c))).join(""))
+  const tail = rest.pop()
+  const middle = rest.map((s, i) => `(?=(.*?${s}))\\${i + 1}`).join("")
+  return new RegExp(`^${head}${tail === undefined ? "" : `${middle}.*${tail}`}$`, "is")
+}
 const NUM = { $type: "number" }
 const HIDE = { _id: 0 }
 
 export class MongoBackend implements Backend {
   transactions = false
   private readonly tx = new AsyncLocalStorage<Held<ClientSession>>()
-  private readonly ready: Promise<{ client: MongoClient; vars: Collection<Doc>; kv: Collection<KvDoc> }>
+  private readonly connection: (
+    retry?: boolean,
+  ) => Promise<{ client: MongoClient; vars: Collection<Doc>; kv: Collection<KvDoc> }>
 
   constructor(url: string) {
-    this.ready = (async () => {
+    this.connection = reconnecting(async () => {
       const { MongoClient } = await load("mongodb", () => import("mongodb"))
       const client = new MongoClient(url)
-      const name = /^mongodb(?:\+srv)?:\/\/[^/]*\/([^?]+)/.exec(url)?.[1]
-      const db = client.db(name ? decodeURIComponent(name) : "defeatdb")
-      const vars = db.collection<Doc>("vars")
-      await vars.createIndex({ type: 1, name: 1, guild: 1, id: 1 }, { unique: true })
-      await vars.createIndex({ type: 1, name: 1, guild: 1, value: 1, id: 1 })
-      const hello = await db.command({ hello: 1 })
-      this.transactions = Boolean(hello.setName || hello.msg === "isdbgrid")
-      return { client, vars, kv: db.collection<KvDoc>("kv") }
-    })()
-    this.ready.catch(() => {})
+      try {
+        const name = /^mongodb(?:\+srv)?:\/\/[^/]*\/([^?]+)/.exec(url)?.[1]
+        const db = client.db(name ? decodeURIComponent(name) : "defeatdb")
+        const vars = db.collection<Doc>("vars")
+        const kv = db.collection<KvDoc>("kv")
+        await vars.createIndex({ type: 1, name: 1, guild: 1, id: 1 }, { unique: true })
+        await vars.createIndex({ type: 1, name: 1, guild: 1, value: 1, id: 1 })
+        await vars.createIndex({ expires: 1 })
+        await kv.createIndex({ expires: 1 })
+        const hello = await db.command({ hello: 1 })
+        this.transactions = Boolean(hello.setName || hello.msg === "isdbgrid")
+        return { client, vars, kv }
+      } catch (e) {
+        await client.close().catch(() => {})
+        throw e
+      }
+    })
+    void this.connection()
+  }
+
+  private get ready() {
+    return this.connection()
   }
 
   private async session() {
@@ -999,7 +1130,7 @@ export class MongoBackend implements Backend {
   }
 
   async close(): Promise<void> {
-    const ready = await this.ready.catch(() => undefined)
+    const ready = await this.connection(false).catch(() => undefined)
     await ready?.client.close()
   }
 }
@@ -1037,7 +1168,10 @@ const redisConnect = async (url: string): Promise<{ send: RedisSend; close(): Pr
   const { createClient } = await load("redis", () => import("redis"))
   const client = createClient({ url })
   client.on("error", () => {})
-  await client.connect()
+  await client.connect().catch((e: unknown) => {
+    client.destroy()
+    throw e
+  })
   return { send: (args) => client.sendCommand(args), close: () => client.close() }
 }
 
@@ -1133,15 +1267,26 @@ if ARGV[1] and not dead(e, ARGV[1]) then return 0 end
 redis.call('DEL', KEYS[1]) redis.call('ZREM', KEYS[2], KEYS[1])
 return 1`
 
+const LUA_WIPE = `local cursor = '0'
+repeat
+  local r = redis.call('SCAN', cursor, 'MATCH', ARGV[1], 'COUNT', 1000)
+  cursor = r[1]
+  for _, k in ipairs(r[2]) do redis.call('DEL', k) end
+until cursor == '0'`
+
 const RP = "defeatdb:"
 
 export class RedisBackend implements Backend {
   readonly transactions = false
-  private readonly ready: Promise<{ send: RedisSend; close(): Promise<unknown> }>
+  private readonly connection: (retry?: boolean) => Promise<{ send: RedisSend; close(): Promise<unknown> }>
 
   constructor(url: string) {
-    this.ready = redisConnect(url)
-    this.ready.catch(() => {})
+    this.connection = reconnecting(() => redisConnect(url))
+    void this.connection()
+  }
+
+  private get ready() {
+    return this.connection()
   }
 
   private async send(...args: string[]) {
@@ -1251,8 +1396,7 @@ export class RedisBackend implements Backend {
   }
 
   async wipe(): Promise<void> {
-    const keys = await this.scan(`${RP}*`)
-    for (let i = 0; i < keys.length; i += 500) await this.send("DEL", ...keys.slice(i, i + 500))
+    await this.script(LUA_WIPE, [], [`${RP}*`])
   }
 
   async kvGet(key: string, now: number): Promise<KvRow | undefined> {
@@ -1301,7 +1445,7 @@ export class RedisBackend implements Backend {
   }
 
   async close(): Promise<void> {
-    const ready = await this.ready.catch(() => undefined)
+    const ready = await this.connection(false).catch(() => undefined)
     await ready?.close()
   }
 }
@@ -1385,11 +1529,15 @@ const part = (n: number) => n + 0
 
 export class DenoKvBackend implements Backend {
   readonly transactions = false
-  private readonly ready: Promise<DenoKv>
+  private readonly connection: (retry?: boolean) => Promise<DenoKv>
 
   constructor(url: string) {
-    this.ready = openDenoKv(url)
-    this.ready.catch(() => {})
+    this.connection = reconnecting(() => openDenoKv(url))
+    void this.connection()
+  }
+
+  private get ready() {
+    return this.connection()
   }
 
   private static parse(e: KvEntry): KvStored | undefined {
@@ -1577,7 +1725,7 @@ export class DenoKvBackend implements Backend {
   }
 
   async close(): Promise<void> {
-    ;(await this.ready.catch(() => undefined))?.close()
+    ;(await this.connection(false).catch(() => undefined))?.close()
   }
 }
 

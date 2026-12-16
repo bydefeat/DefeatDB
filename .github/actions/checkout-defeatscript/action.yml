@@ -1,0 +1,20 @@
+name: Checkout DefeatScript
+description: Shallow checkout of bydefeat/DefeatScript, a SHA-256 repository, into ./DefeatScript
+
+inputs:
+  ref:
+    description: Branch or tag to check out
+    default: main
+
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      env:
+        REF: ${{ inputs.ref }}
+      run: |
+        git init -q --object-format=sha256 DefeatScript
+        cd DefeatScript
+        git remote add origin https://github.com/bydefeat/DefeatScript
+        git fetch -q --depth=1 origin "$REF"
+        git checkout -q --detach FETCH_HEAD
