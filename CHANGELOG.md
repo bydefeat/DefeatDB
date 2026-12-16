@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- MariaDB: `mariadb://` URLs, or a `mysql://` URL to a MariaDB server, recognized by its version (upserts use `VALUES()` there).
+- libSQL and Turso: `libsql://` (with `?authToken=`) and local `file:` URLs, through the optional peer `@libsql/client`. Asynchronous, with the same transactions and savepoints as the other SQL databases.
+
 ## 1.0.1
 
 - License: GNU LGPL 3.0 or later (was LGPL 2.1). `LICENSE` holds the LGPL 3.0 and `COPYING` the GPL 3.0 it builds on.

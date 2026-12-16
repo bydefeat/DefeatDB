@@ -321,12 +321,55 @@ const unsafePool = (sql: Unsafe, close: () => Promise<unknown>): Pool => {
 
 type MysqlQueryable = { query(q: string, p: unknown[]): Promise<[unknown, unknown]> }
 
-const connect = async (url: string, mysql: boolean): Promise<Pool> => {
+/** pg: PostgreSQL; mysql: MySQL and MariaDB; sqlite: libSQL (Turso or a local file) */
+export type Dialect = "pg" | "mysql" | "sqlite"
+
+type LibsqlResult = { rows: ArrayLike<unknown>[]; columns: string[]; rowsAffected: number }
+type LibsqlRunner = { execute(stmt: { sql: string; args: unknown[] }): Promise<LibsqlResult> }
+type LibsqlTx = LibsqlRunner & { commit(): Promise<void>; rollback(): Promise<void>; close(): void }
+
+const libsqlPool = async (url: string): Promise<Pool> => {
+  const { createClient } = await load("@libsql/client", () => import("@libsql/client"))
+  const client = createClient({ url })
+  const wrap =
+    (s: LibsqlRunner): Query =>
+    async (q, p = []) => {
+      const r = await s.execute({ sql: q, args: p })
+      const rows = r.rows.map((row) => Object.fromEntries(r.columns.map((c, i) => [c, row[i]])))
+      return { rows, count: r.rows.length || r.rowsAffected }
+    }
+  return {
+    query: wrap(client as unknown as LibsqlRunner),
+    // a remote libSQL server keeps no state between requests: BEGIN only holds inside a transaction stream
+    reserve: async () => {
+      let tx: LibsqlTx | undefined
+      return {
+        query: async (q, p) => {
+          if (q === "START TRANSACTION") {
+            tx = (await client.transaction("write")) as unknown as LibsqlTx
+            return { rows: [], count: 0 }
+          }
+          if (!tx) throw new DefeatError("libSQL: no transaction is open on this connection")
+          if (q === "COMMIT" || q === "ROLLBACK") {
+            await (q === "COMMIT" ? tx.commit() : tx.rollback())
+            return { rows: [], count: 0 }
+          }
+          return wrap(tx)(q, p)
+        },
+        release: () => tx?.close(),
+      }
+    },
+    close: async () => client.close(),
+  }
+}
+
+const connect = async (url: string, dialect: Dialect): Promise<Pool> => {
+  if (dialect === "sqlite") return libsqlPool(url)
   if ("Bun" in globalThis) {
     const sql = new Bun.SQL(url)
     return unsafePool(sql as unknown as Unsafe, () => sql.close())
   }
-  if (!mysql) {
+  if (dialect === "pg") {
     const pg = await load("postgres", () => import("postgres"))
     const sql = pg.default(url, { onnotice: () => {} })
     return unsafePool(sql as unknown as Unsafe, () => sql.end())
@@ -353,8 +396,9 @@ const connect = async (url: string, mysql: boolean): Promise<Pool> => {
 
 const SCOPE = "type = ? AND name = ? AND guild = ? AND num IS NOT NULL"
 
-const schema = (mysql: boolean): string[] => {
-  const key = (n: number) => `${mysql ? `VARCHAR(${n})` : 'TEXT COLLATE "C"'} NOT NULL`
+const schema = (dialect: Dialect): string[] => {
+  const mysql = dialect === "mysql"
+  const key = (n: number) => `${mysql ? `VARCHAR(${n})` : dialect === "pg" ? 'TEXT COLLATE "C"' : "TEXT"} NOT NULL`
   const text = mysql ? "LONGTEXT" : "TEXT"
   const tail = mysql ? " CHARACTER SET utf8mb4 COLLATE utf8mb4_bin" : ""
   const rank = "(type, name, guild, num, id)"
@@ -365,11 +409,14 @@ const schema = (mysql: boolean): string[] => {
   ]
 }
 
-const upsert = (mysql: boolean, table: string, cols: string[], keys: string[]): string => {
+/** The inserted value of column c in ON DUPLICATE KEY UPDATE: MariaDB has no row alias (AS x), only VALUES(c). */
+const inserted = (mariadb: boolean, c: string) => (mariadb ? `VALUES(${c})` : `x.${c}`)
+
+const upsert = (dialect: Dialect, mariadb: boolean, table: string, cols: string[], keys: string[]): string => {
   const head = `INSERT INTO ${table} (${cols.join(", ")}) VALUES (${cols.map(() => "?").join(", ")})`
   const rest = cols.filter((c) => !keys.includes(c))
-  return mysql
-    ? `${head} AS x ON DUPLICATE KEY UPDATE ${rest.map((c) => `${c} = x.${c}`).join(", ")}`
+  return dialect === "mysql"
+    ? `${head}${mariadb ? "" : " AS x"} ON DUPLICATE KEY UPDATE ${rest.map((c) => `${c} = ${inserted(mariadb, c)}`).join(", ")}`
     : `${head} ON CONFLICT (${keys.join(", ")}) DO UPDATE SET ${rest.map((c) => `${c} = EXCLUDED.${c}`).join(", ")}`
 }
 
@@ -519,8 +566,8 @@ const turn = <T, R>(h: Held<T>, f: () => Promise<R>, timeout: number): Promise<R
 export class SqlBackend implements Backend {
   private readonly tx = new AsyncLocalStorage<Held<Conn>>()
   private readonly ready: Promise<Pool>
-  private readonly upsertVar: string
-  private readonly upsertKv: string
+  private upsertVar = ""
+  private upsertKv = ""
   private readonly text: string
   private savepoints = 0
   /**
@@ -530,20 +577,30 @@ export class SqlBackend implements Backend {
    */
   deadlockTimeout?: number
 
+  private readonly dialect: Dialect
   private readonly mysql: boolean
+  /** a MySQL URL that turned out to be MariaDB, known once connected */
+  private mariadb = false
 
-  constructor(url: string, mysql: boolean) {
-    this.mysql = mysql
-    this.upsertVar = upsert(
-      mysql,
-      "vars",
-      ["type", "name", "guild", "id", "value", "num", "kind", "expires"],
-      ["type", "name", "guild", "id"],
-    )
-    this.upsertKv = upsert(mysql, "kv", ["k", "value", "num", "kind", "expires"], ["k"])
-    this.text = `COALESCE(value, CAST(num AS ${mysql ? "CHAR" : "TEXT"}))`
-    this.ready = connect(url, mysql).then(async (pool) => {
-      for (const s of schema(mysql)) await pool.query(s)
+  constructor(url: string, dialect: Dialect) {
+    this.dialect = dialect
+    this.mysql = dialect === "mysql"
+    this.text =
+      dialect === "sqlite"
+        ? // a REAL column prints 5 as 5.0: whole numbers print as integers, like PostgreSQL and MySQL
+          "COALESCE(value, CASE WHEN num = CAST(num AS INTEGER) THEN CAST(CAST(num AS INTEGER) AS TEXT) ELSE CAST(num AS TEXT) END)"
+        : `COALESCE(value, CAST(num AS ${this.mysql ? "CHAR" : "TEXT"}))`
+    this.ready = connect(url.replace(/^mariadb:/, "mysql:"), dialect).then(async (pool) => {
+      if (this.mysql) this.mariadb = /mariadb/i.test(String((await pool.query("SELECT VERSION() AS v")).rows[0]?.v))
+      this.upsertVar = upsert(
+        dialect,
+        this.mariadb,
+        "vars",
+        ["type", "name", "guild", "id", "value", "num", "kind", "expires"],
+        ["type", "name", "guild", "id"],
+      )
+      this.upsertKv = upsert(dialect, this.mariadb, "kv", ["k", "value", "num", "kind", "expires"], ["k"])
+      for (const s of schema(dialect)) await pool.query(s)
       return pool
     })
     this.ready.catch(() => {})
@@ -556,7 +613,7 @@ export class SqlBackend implements Backend {
   private async q(sql: string, params: unknown[] = []) {
     const pool = await this.ready
     let i = 0
-    const text = this.mysql ? sql : sql.replace(/\?/g, () => `$${++i}`)
+    const text = this.dialect === "pg" ? sql.replace(/\?/g, () => `$${++i}`) : sql
     return this.route(this.tx.getStore(), (conn) => (conn ?? pool).query(text, params))
   }
 
@@ -595,6 +652,7 @@ export class SqlBackend implements Backend {
   }
 
   async put(r: Row): Promise<void> {
+    await this.ready
     await this.q(this.upsertVar, [r.type, r.name, r.guild, r.id, ...split(r.value), r.kind, r.expires])
   }
 
@@ -618,10 +676,11 @@ export class SqlBackend implements Backend {
       )
       return r.rows[0]?.num as number | undefined
     }
+    await this.ready
     return this.transaction(async () => {
       await this.q(
-        `${insert} AS x ON DUPLICATE KEY UPDATE
-           num = IF(${old}, x.num, vars.num + ?),
+        `${insert}${this.mariadb ? "" : " AS x"} ON DUPLICATE KEY UPDATE
+           num = IF(${old}, ${inserted(this.mariadb, "num")}, vars.num + ?),
            value = IF(${old}, NULL, vars.value),
            kind = IF(${old}, 0, vars.kind),
            expires = IF(${old}, 0, vars.expires)`,
@@ -683,6 +742,7 @@ export class SqlBackend implements Backend {
   }
 
   async kvPut(r: KvRow): Promise<void> {
+    await this.ready
     await this.q(this.upsertKv, [r.key, ...split(r.value), r.kind, r.expires])
   }
 
@@ -691,9 +751,10 @@ export class SqlBackend implements Backend {
   }
 
   async kvList(prefix: string, now: number): Promise<KvRow[]> {
-    const [cond, params] = this.mysql
-      ? ["LEFT(k, CHAR_LENGTH(?)) = ?", [prefix, prefix]]
-      : ["starts_with(k, ?)", [prefix]]
+    const [cond, params] =
+      this.dialect === "pg"
+        ? ["starts_with(k, ?)", [prefix]]
+        : [this.mysql ? "LEFT(k, CHAR_LENGTH(?)) = ?" : "substr(k, 1, length(?)) = ?", [prefix, prefix]]
     return (await this.q(`SELECT * FROM kv WHERE ${cond} AND ${LIVE} ORDER BY k`, [...params, now])).rows.map((r) =>
       fromSql<KvRow>({ ...r, key: r.k }),
     )
@@ -1016,9 +1077,12 @@ export class MongoBackend implements Backend {
 }
 
 export const openUrl = (url: string): Backend => {
-  const scheme = url.slice(0, Math.max(0, url.indexOf("://")))
-  if (scheme === "postgres" || scheme === "postgresql") return new SqlBackend(url, false)
-  if (scheme === "mysql") return new SqlBackend(url, true)
+  const scheme = url.slice(0, Math.max(0, url.indexOf(":")))
+  if (scheme === "postgres" || scheme === "postgresql") return new SqlBackend(url, "pg")
+  if (scheme === "mysql" || scheme === "mariadb") return new SqlBackend(url, "mysql")
+  if (scheme === "libsql" || scheme === "file") return new SqlBackend(url, "sqlite")
   if (scheme === "mongodb" || scheme === "mongodb+srv") return new MongoBackend(url)
-  throw new DefeatError(`Unsupported database URL scheme "${scheme}", use postgres://, mysql:// or mongodb://`)
+  throw new DefeatError(
+    `Unsupported database URL scheme "${scheme}", use postgres://, mysql://, mariadb://, libsql://, file: or mongodb://`,
+  )
 }

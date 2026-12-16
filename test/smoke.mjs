@@ -1,4 +1,7 @@
 import assert from "node:assert/strict"
+import { mkdtempSync } from "node:fs"
+import { tmpdir } from "node:os"
+import { join } from "node:path"
 import { Container, compile, DefeatClient, run } from "@bydefeat/defeatscript"
 import { defeatDB } from "../dist/index.js"
 
@@ -6,6 +9,9 @@ const targets = [
   ["sqlite", { path: ":memory:" }],
   ["postgres", process.env.DEFEATDB_PG_URL && { url: process.env.DEFEATDB_PG_URL }],
   ["mysql", process.env.DEFEATDB_MYSQL_URL && { url: process.env.DEFEATDB_MYSQL_URL }],
+  ["mariadb", process.env.DEFEATDB_MARIADB_URL && { url: process.env.DEFEATDB_MARIADB_URL }],
+  ["libsql", { url: `file:${join(mkdtempSync(join(tmpdir(), "defeatdb-smoke-")), "smoke.db").replaceAll("\\", "/")}` }],
+  ["libsql-remote", process.env.DEFEATDB_LIBSQL_URL && { url: process.env.DEFEATDB_LIBSQL_URL }],
   ["mongodb", process.env.DEFEATDB_MONGO_URL && { url: process.env.DEFEATDB_MONGO_URL }],
 ].filter(([, options]) => options)
 

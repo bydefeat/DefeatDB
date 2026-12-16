@@ -38,6 +38,9 @@ const BACKENDS: [string, string | undefined][] = [
   ["sqlite", ":memory:"],
   ["postgres", process.env.DEFEATDB_PG_URL],
   ["mysql", process.env.DEFEATDB_MYSQL_URL],
+  ["mariadb", process.env.DEFEATDB_MARIADB_URL],
+  ["libsql", `file:${join(mkdtempSync(join(tmpdir(), "defeatdb-libsql-")), "test.db").replaceAll("\\", "/")}`],
+  ["libsql-remote", process.env.DEFEATDB_LIBSQL_URL],
   ["mongodb", process.env.DEFEATDB_MONGO_URL],
 ]
 

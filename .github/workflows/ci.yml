@@ -23,6 +23,16 @@ jobs:
           MYSQL_DATABASE: defeatdb_test
         ports: ["3306:3306"]
         options: --health-cmd "mysqladmin ping -h 127.0.0.1" --health-interval 5s --health-timeout 5s --health-retries 30
+      mariadb:
+        image: mariadb:11.8
+        env:
+          MARIADB_ALLOW_EMPTY_ROOT_PASSWORD: "yes"
+          MARIADB_DATABASE: defeatdb_test
+        ports: ["3307:3306"]
+        options: --health-cmd "healthcheck.sh --connect --innodb_initialized" --health-interval 5s --health-timeout 5s --health-retries 30
+      libsql:
+        image: ghcr.io/tursodatabase/libsql-server:latest
+        ports: ["8080:8080"]
       mongo:
         image: mongo:8
         ports: ["27017:27017"]
@@ -30,6 +40,8 @@ jobs:
     env:
       DEFEATDB_PG_URL: postgres://postgres@127.0.0.1:5432/defeatdb_test
       DEFEATDB_MYSQL_URL: mysql://root@127.0.0.1:3306/defeatdb_test
+      DEFEATDB_MARIADB_URL: mariadb://root@127.0.0.1:3307/defeatdb_test
+      DEFEATDB_LIBSQL_URL: libsql://127.0.0.1:8080?tls=0
       DEFEATDB_MONGO_URL: mongodb://127.0.0.1:27017/defeatdb_test
     steps:
       - uses: actions/checkout@v4

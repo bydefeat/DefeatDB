@@ -3,7 +3,7 @@
 The official database extension for [DefeatScript](https://github.com/bydefeat/DefeatScript).
 
 - Native SQLite: `bun:sqlite` on Bun, `node:sqlite` on Node 22.13+ and Deno 2. No ORM, no extra dependencies.
-- PostgreSQL, MySQL and MongoDB with the same functions, chosen by a URL.
+- PostgreSQL, MySQL, MariaDB, libSQL/Turso and MongoDB with the same functions, chosen by a URL.
 - Typed values: numbers stay numbers, `"007"` stays a string, objects and arrays are stored as JSON, bigints survive.
 - Declared variables with types and defaults, validated when `defeatDB()` is called.
 - Atomic `$incrementVar` (one SQL statement, safe across processes), TTL/expiry, transactions, bulk writes.
@@ -53,7 +53,7 @@ await client.login()
 | --- | --- |
 | `path` | SQLite file, default `defeatdb.sqlite`. `:memory:` works. |
 | `database` | Any synchronous driver with `exec(sql)`, `prepare(sql) → { get, all, run }` and `close()` (the `bun:sqlite` / `node:sqlite` shape). |
-| `url` | `postgres://`, `mysql://` or `mongodb://` connection string, see below. |
+| `url` | `postgres://`, `mysql://`, `mariadb://`, `libsql://`, `file:` or `mongodb://` connection string, see below. |
 | `backend` | Your own object implementing the exported `Backend` interface. |
 | `variables` | `name: default` (type inferred: number, bool, otherwise any) or `name: { type, default }`. Types: `number`, `string`, `bool`, `json`, `any`. `default` may be a function. Values written to a declared variable are coerced (`"5"` → `5`) or rejected. |
 
@@ -146,19 +146,22 @@ Only numeric values are ranked. Ties are ordered by ID.
 
 A rank lookup counts the index entries ahead of the ID, so it costs O(rank) index steps with no table scan and no sort.
 
-## PostgreSQL, MySQL and MongoDB
+## PostgreSQL, MySQL, MariaDB, libSQL and MongoDB
 
 ```ts
 defeatDB({ url: "postgres://user:pass@localhost:5432/bot" })
 defeatDB({ url: "mysql://user:pass@localhost:3306/bot" })
+defeatDB({ url: "mariadb://user:pass@localhost:3306/bot" })
+defeatDB({ url: "libsql://bot-you.turso.io?authToken=..." })
+defeatDB({ url: "file:data/bot.db" })
 defeatDB({ url: "mongodb://localhost:27017/bot" })
 ```
 
-Tables (`vars`, `kv`) or collections are created on first use. On Bun, PostgreSQL and MySQL use the built-in `Bun.SQL`. On Node and Deno install the driver: `postgres` or `mysql2`. MongoDB always needs `mongodb`. These are optional peer dependencies, loaded only when that URL is used.
+Tables (`vars`, `kv`) or collections are created on first use. On Bun, PostgreSQL and MySQL use the built-in `Bun.SQL`. On Node and Deno install the driver: `postgres` or `mysql2`. MariaDB is spoken to through the MySQL driver and recognized by its version, so a `mysql://` URL to a MariaDB server works too. libSQL (Turso, `sqld`, or a local `file:` database) needs `@libsql/client`, and MongoDB always needs `mongodb`. These are optional peer dependencies, loaded only when that URL is used.
 
 Under DefeatScript's `sandbox` option every guild gets its own data: user, global and custom variables, leaderboards, searches, `$deleteRecords`, `$wipeDB` and cooldowns only see what that guild's scripts wrote, and `$dbExport`/`$dbImport` are refused. Change events (`variableCreate`, ...) run as the guild whose script made the change; a change made by the bot's own JavaScript runs as the guild of the record, and one of no guild (user, global, custom) fires no sandboxed handler. A guild's `$schedule` survives restarts like any other. Its variables and cooldowns are kept within the client's `tenantLimits.storeKeys` and `storeBytes` (sizes counted as JSON text, like the store's): a budget of their own, next to the core store's, with the same limits. A write that would go over is refused with the usual sandbox quota error; overwriting with a value no larger, and deleting, always works. The use is counted from the database on a guild's first write, kept up to date after, and counted again (at most every 5 seconds) before a write is refused, so expired values free their room. Outside the sandbox nothing changes. `definitions()` returns the extension's functions without opening a database, for tools such as the language server.
 
-SQLite stays synchronous. The other databases are asynchronous, which DefeatScript handles transparently, so `$dbTransaction` code may await there. `$incrementVar` and every write are single atomic upserts on all of them. Transactions use the database's default isolation, so do read-then-write in `$incrementVar` rather than in a transaction. MongoDB transactions need a replica set; on a standalone server the code runs without rollback, so what it wrote before it failed stays, and its events fire. A nested `$dbTransaction` rolls back only its own writes on PostgreSQL, MySQL and SQLite (a savepoint), and only its own events are dropped; nested transactions started at the same time run one after another, and a write of the enclosing transaction's own code waits while one runs, so a nested rollback never takes it along. A nested transaction started while its outer one is open is part of it even when the code does not wait for it (`$async`): the outer one commits once it is done. Two parts of one transaction that wait for each other (a nested transaction awaiting work that the enclosing code started and that itself waits for its turn on the connection, such as another nested transaction, or `$incrementVar` on MySQL) would never finish: once the connection did nothing for `deadlockTimeout` ms (10 s by default, a property of the backend, `db.db.backend`), the waiting part fails with an error instead. MongoDB has no savepoints: there a nested transaction is part of the outer one, and its writes stay if it fails. Code a transaction started that outlives it (`$async`, timers) writes outside it once it is over, and is refused if the transaction, or one it was nested in, rolled back. A write that arrives while the COMMIT itself is running waits for it: it goes ahead if the COMMIT holds and is refused if it fails. MySQL keys are limited to 255 characters for names and IDs, and its `utf8mb4_bin` collation ignores trailing spaces when comparing, so `"a"` and `"a "` name the same variable or key there. TTLs too long to store run out at the largest time every database keeps exactly (2^53 ms), in effect never.
+SQLite stays synchronous. The other databases, libSQL included, are asynchronous, which DefeatScript handles transparently, so `$dbTransaction` code may await there. `$incrementVar` and every write are single atomic upserts on all of them. Transactions use the database's default isolation, so do read-then-write in `$incrementVar` rather than in a transaction. MongoDB transactions need a replica set; on a standalone server the code runs without rollback, so what it wrote before it failed stays, and its events fire. A nested `$dbTransaction` rolls back only its own writes on PostgreSQL, MySQL, MariaDB, libSQL and SQLite (a savepoint), and only its own events are dropped; nested transactions started at the same time run one after another, and a write of the enclosing transaction's own code waits while one runs, so a nested rollback never takes it along. A nested transaction started while its outer one is open is part of it even when the code does not wait for it (`$async`): the outer one commits once it is done. Two parts of one transaction that wait for each other (a nested transaction awaiting work that the enclosing code started and that itself waits for its turn on the connection, such as another nested transaction, or `$incrementVar` on MySQL and MariaDB) would never finish: once the connection did nothing for `deadlockTimeout` ms (10 s by default, a property of the backend, `db.db.backend`), the waiting part fails with an error instead. MongoDB has no savepoints: there a nested transaction is part of the outer one, and its writes stay if it fails. Code a transaction started that outlives it (`$async`, timers) writes outside it once it is over, and is refused if the transaction, or one it was nested in, rolled back. A write that arrives while the COMMIT itself is running waits for it: it goes ahead if the COMMIT holds and is refused if it fails. MySQL and MariaDB keys are limited to 255 characters for names and IDs, and its `utf8mb4_bin` collation ignores trailing spaces when comparing, so `"a"` and `"a "` name the same variable or key there. TTLs too long to store run out at the largest time every database keeps exactly (2^53 ms), in effect never.
 
 ## License
 
