@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.2.1
+
+- Errors for a missing ID read "needs an ID" (was "needs a ID").
+- README: how `$incrementVar` stays atomic on each database, and what answers leaderboards.
+
 ## 1.2.0
 
 - Redis (and servers compatible with it, such as Valkey): `redis://` and `rediss://` URLs, through `Bun.RedisClient` on Bun and the optional peer `redis` elsewhere. Leaderboards are sorted sets; every write is one Lua script.

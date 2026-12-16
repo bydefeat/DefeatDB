@@ -843,7 +843,7 @@ const anyGuild = (ctx: Ctx): string => {
 
 const target = (ctx: Ctx, type: VarType, fn: string, id?: string, guild?: string): [string, string] => {
   const required = (what: string) => {
-    if (!id) throw new DefeatError(`${fn} needs a ${what}`)
+    if (!id) throw new DefeatError(`${fn} needs ${what}`)
     return id
   }
   switch (type) {
@@ -854,7 +854,7 @@ const target = (ctx: Ctx, type: VarType, fn: string, id?: string, guild?: string
     case "channel":
       return [contextChannel(ctx, fn, id), guild || anyGuild(ctx)]
     case "role":
-      return [required("role ID"), contextGuild(ctx, fn, guild)]
+      return [required("a role ID"), contextGuild(ctx, fn, guild)]
     case "guild":
       return [contextGuild(ctx, fn, id), ""]
     case "message":
@@ -862,7 +862,7 @@ const target = (ctx: Ctx, type: VarType, fn: string, id?: string, guild?: string
     case "global":
       return ["", ""]
     default:
-      return [required("ID"), ""]
+      return [required("an ID"), ""]
   }
 }
 
