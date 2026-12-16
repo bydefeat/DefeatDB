@@ -40,10 +40,12 @@ import {
 
 export {
   type Backend,
+  DenoKvBackend,
   type Driver,
   type Key,
   type KvRow,
   MongoBackend,
+  RedisBackend,
   type Row,
   type Scope,
   SqlBackend,

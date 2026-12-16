@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.2.0
+
+- Redis (and servers compatible with it, such as Valkey): `redis://` and `rediss://` URLs, through `Bun.RedisClient` on Bun and the optional peer `redis` elsewhere. Leaderboards are sorted sets; every write is one Lua script.
+- Deno KV: `denokv:` URLs (Deno's default database, a file, `:memory:` or a KV Connect URL), through `Deno.openKv` on Deno and the optional peer `@deno/kv` on Node and Bun. Data written by any of the three runtimes reads back on the others.
+- Neither can roll back: a failed `$dbTransaction` keeps what it wrote there, as on a standalone MongoDB.
+
 ## 1.1.0
 
 - MariaDB: `mariadb://` URLs, or a `mysql://` URL to a MariaDB server, recognized by its version (upserts use `VALUES()` there).

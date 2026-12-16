@@ -1,7 +1,7 @@
 {
   "name": "@bydefeat/defeat.db",
   "version": "1.1.0",
-  "description": "Official database extension for DefeatScript: SQLite, libSQL/Turso, PostgreSQL, MySQL, MariaDB and MongoDB, typed values, atomic ops, leaderboards.",
+  "description": "Official database extension for DefeatScript: SQLite, libSQL/Turso, PostgreSQL, MySQL, MariaDB, MongoDB, Redis and Deno KV, typed values, atomic ops, leaderboards.",
   "type": "module",
   "license": "LGPL-3.0-or-later",
   "repository": {
@@ -26,18 +26,23 @@
     "test": "bun test",
     "typecheck": "tsc",
     "lint": "biome check .",
-    "build": "rm -rf dist && bun build src/index.ts --outdir dist --target node --format esm --external bun:sqlite --external @bydefeat/defeatscript --external postgres --external mysql2 --external mysql2/promise --external mongodb --external @libsql/client && tsc -p tsconfig.build.json",
+    "build": "rm -rf dist && bun build src/index.ts --outdir dist --target node --format esm --external bun:sqlite --external @bydefeat/defeatscript --external postgres --external mysql2 --external mysql2/promise --external mongodb --external @libsql/client --external redis --external @deno/kv && tsc -p tsconfig.build.json",
     "bench": "bun bench/bench.ts",
     "smoke": "node test/smoke.mjs"
   },
   "peerDependencies": {
     "@bydefeat/defeatscript": "^1.0.0",
+    "@deno/kv": ">=0.14",
     "@libsql/client": ">=0.15",
     "mongodb": ">=6",
     "mysql2": ">=3",
-    "postgres": ">=3"
+    "postgres": ">=3",
+    "redis": ">=5"
   },
   "peerDependenciesMeta": {
+    "@deno/kv": {
+      "optional": true
+    },
     "@libsql/client": {
       "optional": true
     },
@@ -49,16 +54,21 @@
     },
     "postgres": {
       "optional": true
+    },
+    "redis": {
+      "optional": true
     }
   },
   "devDependencies": {
     "@biomejs/biome": "^2.6.11",
     "@bydefeat/defeatscript": "file:../DefeatScript",
+    "@deno/kv": "^0.14.2",
     "@libsql/client": "^0.18.0",
     "@types/bun": "^1.4.5",
     "mongodb": "^7.10.0",
     "mysql2": "^3.26.6",
     "postgres": "^4.3.0",
+    "redis": "^6.4.0",
     "typescript": "^7.0.2"
   }
 }

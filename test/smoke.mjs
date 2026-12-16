@@ -13,6 +13,8 @@ const targets = [
   ["libsql", { url: `file:${join(mkdtempSync(join(tmpdir(), "defeatdb-smoke-")), "smoke.db").replaceAll("\\", "/")}` }],
   ["libsql-remote", process.env.DEFEATDB_LIBSQL_URL && { url: process.env.DEFEATDB_LIBSQL_URL }],
   ["mongodb", process.env.DEFEATDB_MONGO_URL && { url: process.env.DEFEATDB_MONGO_URL }],
+  ["redis", process.env.DEFEATDB_REDIS_URL && { url: process.env.DEFEATDB_REDIS_URL }],
+  ["denokv", { url: `denokv:${join(mkdtempSync(join(tmpdir(), "defeatdb-smoke-")), "smoke.kv")}` }],
 ].filter(([, options]) => options)
 
 for (const [label, options] of targets) {
@@ -39,5 +41,5 @@ for (const [label, options] of targets) {
   assert.equal(await ext.db.deleteWhere({ value: "10" }), 1)
   await exec("$wipeDB")
   await ext.db.close()
-  console.log(`node ${process.version} ${label} smoke ok`)
+  console.log(`${globalThis.Deno ? `deno ${Deno.version.deno}` : `node ${process.version}`} ${label} smoke ok`)
 }

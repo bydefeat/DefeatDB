@@ -33,6 +33,10 @@ jobs:
       libsql:
         image: ghcr.io/tursodatabase/libsql-server:latest
         ports: ["8080:8080"]
+      redis:
+        image: redis:8
+        ports: ["6379:6379"]
+        options: --health-cmd "redis-cli ping" --health-interval 5s --health-timeout 5s --health-retries 20
       mongo:
         image: mongo:8
         ports: ["27017:27017"]
@@ -43,6 +47,7 @@ jobs:
       DEFEATDB_MARIADB_URL: mariadb://root@127.0.0.1:3307/defeatdb_test
       DEFEATDB_LIBSQL_URL: libsql://127.0.0.1:8080?tls=0
       DEFEATDB_MONGO_URL: mongodb://127.0.0.1:27017/defeatdb_test
+      DEFEATDB_REDIS_URL: redis://127.0.0.1:6379/0
     steps:
       - uses: actions/checkout@v4
         with:
@@ -58,6 +63,9 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 22
+      - uses: denoland/setup-deno@v2
+        with:
+          deno-version: v2.x
       - run: bun install --frozen-lockfile && bun run build
         working-directory: DefeatScript
       - run: bun install --frozen-lockfile
@@ -71,4 +79,6 @@ jobs:
       - run: bun run build
         working-directory: DefeatDB
       - run: node test/smoke.mjs
+        working-directory: DefeatDB
+      - run: deno run -A --unstable-kv test/smoke.mjs
         working-directory: DefeatDB

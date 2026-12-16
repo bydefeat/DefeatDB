@@ -42,6 +42,8 @@ const BACKENDS: [string, string | undefined][] = [
   ["libsql", `file:${join(mkdtempSync(join(tmpdir(), "defeatdb-libsql-")), "test.db").replaceAll("\\", "/")}`],
   ["libsql-remote", process.env.DEFEATDB_LIBSQL_URL],
   ["mongodb", process.env.DEFEATDB_MONGO_URL],
+  ["redis", process.env.DEFEATDB_REDIS_URL],
+  ["denokv", `denokv:${join(mkdtempSync(join(tmpdir(), "defeatdb-denokv-")), "test.kv")}`],
 ]
 
 for (const [label, target] of BACKENDS) {
@@ -198,7 +200,7 @@ for (const [label, target] of BACKENDS) {
       test("transactions roll back data and queued events", async () => {
         const { exec, db, seen } = await setup({}, [{ type: "variableCreate", code: "$record[$data[name]]" }])
         await fails(() => exec("$dbTransaction[$setVar[a;1;1]$setVar[b;1;x]$incrementVar[custom;b;1;1]]")).toThrow()
-        const rollsBack = !(db.backend instanceof MongoBackend) || db.backend.transactions
+        const rollsBack = (db.backend as { transactions?: boolean }).transactions !== false
         if (rollsBack) expect(await db.has("custom", "a", "1")).toBe(false)
         await Bun.sleep(10)
         // without transactions (MongoDB on a standalone server) the writes stayed, and so did their events
@@ -209,20 +211,23 @@ for (const [label, target] of BACKENDS) {
         expect(seen).toEqual([...stayed, ["c"]])
       })
 
-      test.skipIf(!remote || label === "mongodb")("nested transactions roll back only the inner part", async () => {
-        const db = await fresh()
-        await db.transaction(async () => {
-          await db.set("custom", "outer", "1", 1)
-          await fails(() =>
-            db.transaction(async () => {
-              await db.set("custom", "inner", "1", 1)
-              throw new Error("inner")
-            }),
-          ).toThrow("inner")
-        })
-        expect(await db.has("custom", "outer", "1")).toBe(true)
-        expect(await db.has("custom", "inner", "1")).toBe(false)
-      })
+      test.skipIf(!remote || ["mongodb", "redis", "denokv"].includes(label))(
+        "nested transactions roll back only the inner part",
+        async () => {
+          const db = await fresh()
+          await db.transaction(async () => {
+            await db.set("custom", "outer", "1", 1)
+            await fails(() =>
+              db.transaction(async () => {
+                await db.set("custom", "inner", "1", 1)
+                throw new Error("inner")
+              }),
+            ).toThrow("inner")
+          })
+          expect(await db.has("custom", "outer", "1")).toBe(true)
+          expect(await db.has("custom", "inner", "1")).toBe(false)
+        },
+      )
 
       test("bulk set and bulk delete", async () => {
         const { exec, db } = await setup()
@@ -306,6 +311,35 @@ for (const [label, target] of BACKENDS) {
         ])
         expect(await db.leaderboard("user", "coins", { limit: 0 })).toEqual([])
         expect(await exec("$userLeaderboard[coins;desc;1.5;2]|$getUserLeaderboardID[coins;;1.5]")).toBe("2. d ~ 30|a")
+      })
+
+      test("expired rows leave pages, positions, counts and searches, and sweep removes them", async () => {
+        const db = await fresh()
+        await db.set("user", "pts", "a", 30)
+        await db.set("user", "pts", "b", 20, "", 40)
+        await db.set("user", "pts", "c", 20)
+        await db.set("user", "pts", "d", 10)
+        await db.kvSet("k:x", 1, 40, false)
+        await db.kvSet("k:y", 2, 0, false)
+        await Bun.sleep(80)
+        expect(await db.leaderboard("user", "pts")).toEqual([
+          { id: "a", value: 30, position: 1 },
+          { id: "c", value: 20, position: 2 },
+          { id: "d", value: 10, position: 3 },
+        ])
+        expect(await db.leaderboard("user", "pts", { limit: 1, offset: 1 })).toEqual([
+          { id: "c", value: 20, position: 2 },
+        ])
+        expect(await db.rank("user", "pts", "d")).toBe(3)
+        expect(await db.rank("user", "pts", "c", { order: "asc" })).toBe(2)
+        expect(await db.count("user", "pts")).toBe(3)
+        expect((await db.find({ name: "pts" })).map((r) => r.id)).toEqual(["a", "c", "d"])
+        expect(await db.kvList("k:", false)).toEqual([["k:y", 2]])
+        await db.sweep()
+        // gone from storage, not only hidden: asked as of time 0 they would still be live
+        expect(await db.backend.row(["user", "pts", "", "b"], 0)).toBeUndefined()
+        expect(await db.backend.kvGet("k:x", 0)).toBeUndefined()
+        expect(await db.count("user", "pts")).toBe(3)
       })
     })
 
@@ -526,7 +560,7 @@ describe("sqlite only", () => {
   })
 
   test("unknown URL schemes fail clearly", () => {
-    expect(() => new DefeatDB({ url: "redis://x" })).toThrow('Unsupported database URL scheme "redis"')
+    expect(() => new DefeatDB({ url: "cassandra://x" })).toThrow('Unsupported database URL scheme "cassandra"')
   })
 })
 

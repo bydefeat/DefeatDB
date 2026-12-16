@@ -7,20 +7,24 @@
       "devDependencies": {
         "@biomejs/biome": "^2.6.11",
         "@bydefeat/defeatscript": "file:../DefeatScript",
+        "@deno/kv": "^0.14.2",
         "@libsql/client": "^0.18.0",
         "@types/bun": "^1.4.5",
         "mongodb": "^7.10.0",
         "mysql2": "^3.26.6",
         "postgres": "^4.3.0",
+        "redis": "^6.4.0",
         "typescript": "^7.0.2",
       },
       "peerDependencies": {
         "@bydefeat/defeatscript": "^1.0.0",
+        "@libsql/client": ">=0.15",
         "mongodb": ">=6",
         "mysql2": ">=3",
         "postgres": ">=3",
       },
       "optionalPeers": [
+        "@libsql/client",
         "mongodb",
         "mysql2",
         "postgres",
@@ -52,6 +56,18 @@
 
     "@bydefeat/defeatscript": ["@bydefeat/defeatscript@file:../DefeatScript", { "dependencies": { "discord-api-types": "^0.38.63" }, "devDependencies": { "@biomejs/biome": "^2.6.11", "@types/bun": "^1.4.5", "typescript": "^7.0.2" }, "bin": { "defeat": "dist/cli.js" } }],
 
+    "@deno/kv": ["@deno/kv@0.14.2", "", { "optionalDependencies": { "@deno/kv-darwin-arm64": "0.14.2", "@deno/kv-darwin-x64": "0.14.2", "@deno/kv-linux-arm64-gnu": "0.14.2", "@deno/kv-linux-x64-gnu": "0.14.2", "@deno/kv-win32-x64-msvc": "0.14.2" } }, "sha512-yEb3bVCx5/qoj58tcWrRhX3uJgT66XliUbJflCPMD8IaUUEm39GV0LZHV5+BVoRCw0tcdyW43D9V1nxCekRRwQ=="],
+
+    "@deno/kv-darwin-arm64": ["@deno/kv-darwin-arm64@0.14.2", "", { "os": "darwin", "cpu": "arm64" }, "sha512-C6bRpvNaDXpXxYBokg1+Q0/2hAX5AcGLv9Q6dRNKmUMzuVuDb4Oucd0Gtai78cZRVbc2r91s6iTar+XL75jK7A=="],
+
+    "@deno/kv-darwin-x64": ["@deno/kv-darwin-x64@0.14.2", "", { "os": "darwin", "cpu": "x64" }, "sha512-rxJXEpO8qy6pqfymroyfYjH8inY5Wc5UuvgVmqXTx2hm+FAC9sM2Q9QFx5H4749FUQtVFwYCw51SYYABANhK6Q=="],
+
+    "@deno/kv-linux-arm64-gnu": ["@deno/kv-linux-arm64-gnu@0.14.2", "", { "os": "linux", "cpu": "arm64", "libc": "glibc" }, "sha512-C/fj/b3vXJv7ukf8eLT+8dWeMEDHm56/YXIcKlwef+m8j1t7lhwiS7G13goyp1pzl18YsiJhNv0REWcsQcGjpg=="],
+
+    "@deno/kv-linux-x64-gnu": ["@deno/kv-linux-x64-gnu@0.14.2", "", { "os": "linux", "cpu": "x64", "libc": "glibc" }, "sha512-xUwx37RP0/3JJiKn09jNvuXwWNM2y1mhprSH1qrkfCvCH6KVHDfNMhOOJDi7n/zKv7GZtM+9sE3YhbafOLeuYA=="],
+
+    "@deno/kv-win32-x64-msvc": ["@deno/kv-win32-x64-msvc@0.14.2", "", { "os": "win32", "cpu": "x64" }, "sha512-q/UAYlrUKnm4sAK9RIQcuZGFzAY7K4/pCU2thLeBro4Oe6XX3S3G13/m19MmlxOYiC2KumZ3tGYStLMObM6/eQ=="],
+
     "@libsql/client": ["@libsql/client@0.18.0", "", { "dependencies": { "@libsql/core": "^0.18.0", "@libsql/hrana-client": "^0.10.0", "js-base64": "^3.7.5", "libsql": "^0.5.28", "promise-limit": "^2.7.0" } }, "sha512-zMCCo58vv7w27j7+cnt/GW+X6/Rih6cHZ86PKi0AxCMOqMfrVgG9OZ5lW2bDMJhSeOjsv2szH2nJF3A9l36UmA=="],
 
     "@libsql/core": ["@libsql/core@0.18.0", "", { "dependencies": { "js-base64": "^3.7.5" } }, "sha512-N8RR2CIpcgtbKZnXs2KVpw2lJQfinUj3I56e7qRDRpK18Hty0Rr8nr00VmFb4R/DsqOanPB/TaP3+QAQLZeXMg=="],
@@ -81,6 +97,16 @@
     "@mongodb-js/saslprep": ["@mongodb-js/saslprep@1.6.5", "", { "dependencies": { "sparse-bitfield": "^3.0.3" } }, "sha512-MTNAZgvIvwTvtlrO2kvvdbI2NsGwBsEvBgTOSu8QelLlqbILl5xu7HyketKDgbvfsKFVkCTbAbZrWZKEuJlJsw=="],
 
     "@neon-rs/load": ["@neon-rs/load@0.0.4", "", {}, "sha512-kTPhdZyTQxB+2wpiRcFWrDcejc4JI6tkPuS7UZCG4l6Zvc5kU/gGQ/ozvHTh1XR5tS+UlfAfGuPajjzQjCiHCw=="],
+
+    "@redis/bloom": ["@redis/bloom@6.4.0", "", { "peerDependencies": { "@redis/client": "^6.4.0" } }, "sha512-haBv1OKeJoKxoAxwKEHPDKdoZaLIuWAKNr4VFRF2C3Rjjn7Ese5fijEW6295rMBIyddZfuIOcvH1aZ/yKzy8vQ=="],
+
+    "@redis/client": ["@redis/client@6.4.0", "", { "peerDependencies": { "@node-rs/xxhash": "^1.1.0", "@opentelemetry/api": ">=1 <2" }, "optionalPeers": ["@node-rs/xxhash", "@opentelemetry/api"] }, "sha512-XEFSX0W1BUVFwtWC41vk5P/U5CqvacBWypFbmYHdF1gJeIYWWmEzsM2R5mPb+65SdODFQk7xuuMPFP6s1t9nhw=="],
+
+    "@redis/json": ["@redis/json@6.4.0", "", { "peerDependencies": { "@redis/client": "^6.4.0" } }, "sha512-Dtxn3c2u5H5r3MA6kMrFI6iSOo4BIwibwkep94BMBD5ba1Eik1UYIwInX9lZ10RdUT4+BD7ZS9lAoORBvXUEYg=="],
+
+    "@redis/search": ["@redis/search@6.4.0", "", { "peerDependencies": { "@redis/client": "^6.4.0" } }, "sha512-B4L2OD5BMwbOYewQ9KGJfukLUkRQz1gc91TEOxz76KLeJsLbHB0XXa7sKMNoB3JURPWvhuY0PE04fHQVYZPZKg=="],
+
+    "@redis/time-series": ["@redis/time-series@6.4.0", "", { "peerDependencies": { "@redis/client": "^6.4.0" } }, "sha512-5QpeIlX/r0h0//JfJ8h4/Il9i0SGHhnOkdcocOhFDp0pb8VgVCEkxeCkUx8IR3g3rlq+uiPIf4NCueveHS9Vbw=="],
 
     "@types/bun": ["@types/bun@1.4.5", "", { "dependencies": { "bun-types": "1.4.5" } }, "sha512-DpgwNI9z0L1S0gtb45QLCWgwCUcMLnsHYMJHQvpNj7erGiCGBvpggltAIeARrtobNMKMuy0UP7i56tKKgwFs/Q=="],
 
@@ -169,6 +195,8 @@
     "promise-limit": ["promise-limit@2.7.0", "", {}, "sha512-7nJ6v5lnJsXwGprnGXga4wx6d1POjvi5Qmf1ivTRxTjH4Z/9Czja/UCMLVmB9N93GeWOU93XaFaEt6jbuoagNw=="],
 
     "punycode": ["punycode@2.3.1", "", {}, "sha512-vYt7UD1U9Wg6138shLtLOvdAu+8DsC/ilFtEVHcH+wydcSpNE20AfSOduf6MkRFahL5FY7X1oU7nKVZFtfq8Fg=="],
+
+    "redis": ["redis@6.4.0", "", { "dependencies": { "@redis/bloom": "6.4.0", "@redis/client": "6.4.0", "@redis/json": "6.4.0", "@redis/search": "6.4.0", "@redis/time-series": "6.4.0" } }, "sha512-8Xk9zRovBNDzIO3xRi036QFgijIZKeIPjQJ5VhgxV8nxkxDP5GlE5se71G1I4TnUTojbCtmfKzXpioxlDhHJvg=="],
 
     "safer-buffer": ["safer-buffer@2.1.2", "", {}, "sha512-YZo3K82SD7Riyi0E1EQPojLz7kpepnSQI9IyPbHHg1XXXevb5dJI7tpyN2ADxGcQbHG7vcyRHk0cbwqcQriUtg=="],
 

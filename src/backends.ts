@@ -1076,13 +1076,634 @@ export class MongoBackend implements Backend {
   }
 }
 
+/** Rows that match a filter, the way the SQL and MongoDB backends match them, for stores without queries. */
+const matches = (f: Filter, r: Row): boolean => {
+  if (f.type && r.type !== f.type) return false
+  if (f.name && !(f.name.includes("%") ? like(f.name).test(r.name) : r.name === f.name)) return false
+  if (f.id && r.id !== f.id) return false
+  if (f.guildId && r.guild !== f.guildId) return false
+  if (!f.value) return true
+  const text = String(r.value)
+  if (f.value.includes("%")) return like(f.value).test(text)
+  const n = filterNumber(f.value)
+  return n !== undefined && typeof r.value === "number" ? r.value === n : text === f.value
+}
+
+const alive = (expires: number, now: number) => expires === 0 || expires > now
+
+/** Runs fn without a transaction: stores without rollback keep what it wrote before it failed. */
+const noRollback = async <T>(fn: () => MaybePromise<T>, outcome: TxOutcome): Promise<T> => {
+  try {
+    return await fn()
+  } catch (e) {
+    outcome.rolledBack = false
+    throw e
+  }
+}
+
+type RedisSend = (args: string[]) => Promise<unknown>
+
+const redisConnect = async (url: string): Promise<{ send: RedisSend; close(): Promise<unknown> }> => {
+  if ("Bun" in globalThis) {
+    const client = new Bun.RedisClient(url)
+    return { send: ([cmd, ...args]) => client.send(cmd as string, args), close: async () => client.close() }
+  }
+  const { createClient } = await load("redis", () => import("redis"))
+  const client = createClient({ url })
+  // failed commands reject on their own; without a listener a dropped connection would crash the process
+  client.on("error", () => {})
+  await client.connect()
+  return { send: (args) => client.sendCommand(args), close: () => client.close() }
+}
+
+/** key parts without the characters Redis treats specially in keys and patterns (glob, hash tags) */
+const esc = (s: string) => s.replace(/[%:*?[\]\\{}]/g, (c) => `%${c.charCodeAt(0).toString(16).toUpperCase()}`)
+const unesc = (s: string) => s.replace(/%([0-9A-F]{2})/g, (_, h: string) => String.fromCharCode(Number.parseInt(h, 16)))
+
+const LUA_DEAD = "local function dead(e, now) return e ~= '0' and tonumber(e) <= tonumber(now) end\n"
+
+/** KEYS row, scope, expiring in scope, expiring; ARGV id, value, numeric, kind, expires */
+const LUA_PUT = `redis.call('HSET', KEYS[1], 'v', ARGV[2], 'n', ARGV[3], 'k', ARGV[4], 'e', ARGV[5])
+if ARGV[3] == '1' then redis.call('ZADD', KEYS[2], ARGV[2], ARGV[1]) else redis.call('ZREM', KEYS[2], ARGV[1]) end
+if ARGV[5] == '0' then redis.call('ZREM', KEYS[3], ARGV[1]) redis.call('ZREM', KEYS[4], KEYS[1])
+else redis.call('ZADD', KEYS[3], ARGV[5], ARGV[1]) redis.call('ZADD', KEYS[4], ARGV[5], KEYS[1]) end`
+
+/** same KEYS; ARGV id, now, "live" or "dead": drops the row only if it is that */
+const LUA_DROP = `${LUA_DEAD}local e = redis.call('HGET', KEYS[1], 'e')
+if not e then redis.call('ZREM', KEYS[4], KEYS[1]) return 0 end
+if dead(e, ARGV[2]) ~= (ARGV[3] == 'dead') then return 0 end
+redis.call('DEL', KEYS[1]) redis.call('ZREM', KEYS[2], ARGV[1]) redis.call('ZREM', KEYS[3], ARGV[1]) redis.call('ZREM', KEYS[4], KEYS[1])
+return 1`
+
+/** same KEYS; ARGV id, initial, amount, now. The value as text, or nil when it is not a number. */
+const LUA_INCR = `${LUA_DEAD}local e = redis.call('HGET', KEYS[1], 'e')
+if not e or dead(e, ARGV[4]) then
+  redis.call('HSET', KEYS[1], 'v', ARGV[2], 'n', '1', 'k', '0', 'e', '0')
+  redis.call('ZADD', KEYS[2], ARGV[2], ARGV[1]) redis.call('ZREM', KEYS[3], ARGV[1]) redis.call('ZREM', KEYS[4], KEYS[1])
+  return ARGV[2]
+end
+if redis.call('HGET', KEYS[1], 'n') ~= '1' then return false end
+local s = redis.call('ZINCRBY', KEYS[2], ARGV[3], ARGV[1])
+redis.call('HSET', KEYS[1], 'v', s, 'k', '0')
+return s`
+
+/** same KEYS; ARGV id, expires, now */
+const LUA_EXPIRE = `${LUA_DEAD}local e = redis.call('HGET', KEYS[1], 'e')
+if not e or dead(e, ARGV[3]) then return 0 end
+redis.call('HSET', KEYS[1], 'e', ARGV[2])
+if ARGV[2] == '0' then redis.call('ZREM', KEYS[3], ARGV[1]) redis.call('ZREM', KEYS[4], KEYS[1])
+else redis.call('ZADD', KEYS[3], ARGV[2], ARGV[1]) redis.call('ZADD', KEYS[4], ARGV[2], KEYS[1]) end
+return 1`
+
+/** KEYS scope, expiring in scope; ARGV desc, limit, offset, now. id, score, id, score, ... */
+const LUA_TOP = `local gone = {}
+for _, id in ipairs(redis.call('ZRANGEBYSCORE', KEYS[2], '-inf', ARGV[4])) do gone[id] = true end
+local out, skip, want, from = {}, tonumber(ARGV[3]), tonumber(ARGV[2]), 0
+local cmd = ARGV[1] == '1' and 'ZREVRANGE' or 'ZRANGE'
+while want > 0 do
+  local page = redis.call(cmd, KEYS[1], from, from + 199, 'WITHSCORES')
+  if #page == 0 then break end
+  for i = 1, #page, 2 do
+    if want > 0 and not gone[page[i]] then
+      if skip > 0 then skip = skip - 1 else out[#out + 1] = page[i] out[#out + 1] = page[i + 1] want = want - 1 end
+    end
+  end
+  from = from + 200
+end
+return out`
+
+/** KEYS scope, expiring in scope; ARGV id, value, desc, now. Live rows ahead of (value, id). */
+const LUA_RANK = `local function before(a, b)
+  for i = 1, math.min(#a, #b) do
+    local x, y = string.byte(a, i), string.byte(b, i)
+    if x ~= y then return x < y end
+  end
+  return #a < #b
+end
+local id, v, desc = ARGV[1], tonumber(ARGV[2]), ARGV[3] == '1'
+local function ahead(s, other)
+  s = tonumber(s)
+  if desc then return s > v or (s == v and before(id, other)) end
+  return s < v or (s == v and before(other, id))
+end
+local n
+local mine = redis.call('ZSCORE', KEYS[1], id)
+if mine and tonumber(mine) == v then
+  n = desc and redis.call('ZREVRANK', KEYS[1], id) or redis.call('ZRANK', KEYS[1], id)
+else
+  n = desc and redis.call('ZCOUNT', KEYS[1], '(' .. ARGV[2], '+inf') or redis.call('ZCOUNT', KEYS[1], '-inf', '(' .. ARGV[2])
+  for _, o in ipairs(redis.call('ZRANGEBYSCORE', KEYS[1], ARGV[2], ARGV[2])) do if ahead(ARGV[2], o) then n = n + 1 end end
+end
+for _, o in ipairs(redis.call('ZRANGEBYSCORE', KEYS[2], '-inf', ARGV[4])) do
+  local s = redis.call('ZSCORE', KEYS[1], o)
+  if s and ahead(s, o) then n = n - 1 end
+end
+return n`
+
+/** KEYS scope, expiring in scope; ARGV now */
+const LUA_COUNT = `local n = redis.call('ZCARD', KEYS[1])
+for _, o in ipairs(redis.call('ZRANGEBYSCORE', KEYS[2], '-inf', ARGV[1])) do
+  if redis.call('ZSCORE', KEYS[1], o) then n = n - 1 end
+end
+return n`
+
+/** KEYS kv, expiring; ARGV value, numeric, kind, expires */
+const LUA_KV_PUT = `redis.call('HSET', KEYS[1], 'v', ARGV[1], 'n', ARGV[2], 'k', ARGV[3], 'e', ARGV[4])
+if ARGV[4] == '0' then redis.call('ZREM', KEYS[2], KEYS[1]) else redis.call('ZADD', KEYS[2], ARGV[4], KEYS[1]) end`
+
+/** KEYS kv, expiring; ARGV now, or nothing to drop it whatever its expiry */
+const LUA_KV_DROP = `${LUA_DEAD}local e = redis.call('HGET', KEYS[1], 'e')
+if not e then redis.call('ZREM', KEYS[2], KEYS[1]) return 0 end
+if ARGV[1] and not dead(e, ARGV[1]) then return 0 end
+redis.call('DEL', KEYS[1]) redis.call('ZREM', KEYS[2], KEYS[1])
+return 1`
+
+const RP = "defeatdb:"
+
+/**
+ * Redis (or Valkey, Dragonfly, ...). A row is a hash; numeric rows are also in a sorted set per leaderboard,
+ * and rows with an expiry in a sorted set by expiry. Every write is one Lua script, so it is atomic.
+ */
+export class RedisBackend implements Backend {
+  /** Redis has no rollback: a failed $dbTransaction keeps what it wrote. */
+  readonly transactions = false
+  private readonly ready: Promise<{ send: RedisSend; close(): Promise<unknown> }>
+
+  constructor(url: string) {
+    this.ready = redisConnect(url)
+    this.ready.catch(() => {})
+  }
+
+  private async send(...args: string[]) {
+    return (await this.ready).send(args)
+  }
+
+  private keys = ([type, name, guild, id]: Key) => {
+    const scope = [type, name, guild].map(esc).join(":")
+    return [`${RP}v:${scope}:${esc(id)}`, `${RP}z:${scope}`, `${RP}e:${scope}`, `${RP}x`]
+  }
+
+  private script = (lua: string, keys: string[], args: (string | number)[]) =>
+    this.send("EVAL", lua, String(keys.length), ...keys, ...args.map(String))
+
+  /** every key matching a pattern; ponytail: SCAN walks the whole keyspace, fine for a database the bot owns */
+  private async scan(match: string): Promise<string[]> {
+    const keys = new Set<string>()
+    let cursor = "0"
+    do {
+      const [next, batch] = (await this.send("SCAN", cursor, "MATCH", match, "COUNT", "1000")) as [string, string[]]
+      cursor = String(next)
+      for (const k of batch) keys.add(k)
+    } while (cursor !== "0")
+    return [...keys]
+  }
+
+  /** [value, kind, expires] of a hash, if there is one */
+  private async read(key: string): Promise<[unknown, number, number] | undefined> {
+    const [v, n, k, e] = (await this.send("HMGET", key, "v", "n", "k", "e")) as (string | null)[]
+    if (e == null) return undefined
+    return [n === "1" ? Number(v) : v, Number(k), Number(e)]
+  }
+
+  async row(key: Key, now: number): Promise<Row | undefined> {
+    const r = await this.read(this.keys(key)[0] as string)
+    if (!r || !alive(r[2], now)) return undefined
+    const [type, name, guild, id] = key
+    return { type, name, guild, id, value: r[0], kind: r[1], expires: r[2] }
+  }
+
+  async put(r: Row): Promise<void> {
+    const num = typeof r.value === "number"
+    await this.script(LUA_PUT, this.keys([r.type, r.name, r.guild, r.id]), [
+      r.id,
+      String(r.value),
+      num ? "1" : "0",
+      r.kind,
+      r.expires,
+    ])
+  }
+
+  async remove(key: Key, now: number): Promise<boolean> {
+    return Number(await this.script(LUA_DROP, this.keys(key), [key[3], now, "live"])) > 0
+  }
+
+  async increment(key: Key, initial: number, amount: number, now: number): Promise<number | undefined> {
+    const r = await this.script(LUA_INCR, this.keys(key), [key[3], String(initial), String(amount), now])
+    return r == null ? undefined : Number(r)
+  }
+
+  async expire(key: Key, expires: number, now: number): Promise<boolean> {
+    return Number(await this.script(LUA_EXPIRE, this.keys(key), [key[3], expires, now])) > 0
+  }
+
+  async leaderboard(scope: Scope, desc: boolean, limit: number, offset: number, now: number) {
+    const [, z, ze] = this.keys([...scope, ""])
+    const flat = (await this.script(LUA_TOP, [z, ze] as string[], [desc ? "1" : "0", limit, offset, now])) as string[]
+    const rows: { id: string; value: number }[] = []
+    for (let i = 0; i < flat.length; i += 2) rows.push({ id: flat[i] as string, value: Number(flat[i + 1]) })
+    return rows
+  }
+
+  async rank(scope: Scope, id: string, value: number, desc: boolean, now: number): Promise<number> {
+    const [, z, ze] = this.keys([...scope, ""])
+    return Number(await this.script(LUA_RANK, [z, ze] as string[], [id, String(value), desc ? "1" : "0", now]))
+  }
+
+  async count(scope: Scope, now: number): Promise<number> {
+    const [, z, ze] = this.keys([...scope, ""])
+    return Number(await this.script(LUA_COUNT, [z, ze] as string[], [now]))
+  }
+
+  async find(filter: Filter, now: number): Promise<Row[]> {
+    const exact = filter.name?.includes("%") ? undefined : filter.name
+    const parts = [filter.type, exact, filter.guildId, filter.id].map((p) => (p ? esc(p) : "*"))
+    const keys = await this.scan(`${RP}v:${parts.join(":")}`)
+    const rows = await Promise.all(
+      keys.map(async (k): Promise<Row | undefined> => {
+        const r = await this.read(k)
+        const [type, name, guild, id] = k
+          .slice(RP.length + 2)
+          .split(":")
+          .map(unesc) as Key
+        return r && alive(r[2], now) ? { type, name, guild, id, value: r[0], kind: r[1], expires: r[2] } : undefined
+      }),
+    )
+    return rows
+      .filter((r): r is Row => !!r && matches(filter, r))
+      .sort((a, b) => {
+        for (const k of ["type", "name", "guild", "id"] as const) if (a[k] !== b[k]) return a[k] < b[k] ? -1 : 1
+        return 0
+      })
+  }
+
+  async deleteWhere(filter: Filter, now: number): Promise<number> {
+    const rows = await this.find(filter, now)
+    const gone = await Promise.all(rows.map((r) => this.remove([r.type, r.name, r.guild, r.id], now)))
+    return gone.filter(Boolean).length
+  }
+
+  async wipe(): Promise<void> {
+    const keys = await this.scan(`${RP}*`)
+    for (let i = 0; i < keys.length; i += 500) await this.send("DEL", ...keys.slice(i, i + 500))
+  }
+
+  async kvGet(key: string, now: number): Promise<KvRow | undefined> {
+    const r = await this.read(`${RP}k:${esc(key)}`)
+    return r && alive(r[2], now) ? { key, value: r[0], kind: r[1], expires: r[2] } : undefined
+  }
+
+  async kvPut(r: KvRow): Promise<void> {
+    const num = typeof r.value === "number"
+    await this.script(
+      LUA_KV_PUT,
+      [`${RP}k:${esc(r.key)}`, `${RP}x`],
+      [String(r.value), num ? "1" : "0", r.kind, r.expires],
+    )
+  }
+
+  async kvDelete(key: string): Promise<boolean> {
+    return Number(await this.script(LUA_KV_DROP, [`${RP}k:${esc(key)}`, `${RP}x`], [])) > 0
+  }
+
+  async kvList(prefix: string, now: number): Promise<KvRow[]> {
+    const keys = await this.scan(`${RP}k:${esc(prefix)}*`)
+    const rows = await Promise.all(keys.map((k) => this.kvGet(unesc(k.slice(RP.length + 2)), now)))
+    return rows.filter((r): r is KvRow => !!r).sort((a, b) => (a.key < b.key ? -1 : a.key > b.key ? 1 : 0))
+  }
+
+  async sweep(now: number): Promise<void> {
+    for (;;) {
+      const due = (await this.send("ZRANGEBYSCORE", `${RP}x`, "-inf", String(now), "LIMIT", "0", "500")) as string[]
+      for (const k of due) {
+        if (k.startsWith(`${RP}k:`)) await this.script(LUA_KV_DROP, [k, `${RP}x`], [now])
+        else {
+          const key = k
+            .slice(RP.length + 2)
+            .split(":")
+            .map(unesc) as Key
+          await this.script(LUA_DROP, this.keys(key), [key[3], now, "dead"])
+        }
+      }
+      if (due.length < 500) return
+    }
+  }
+
+  transaction<T>(fn: () => MaybePromise<T>, outcome: TxOutcome = {}): Promise<T> {
+    return noRollback(fn, outcome)
+  }
+
+  async close(): Promise<void> {
+    const ready = await this.ready.catch(() => undefined)
+    await ready?.close()
+  }
+}
+
+type KvKey = readonly (string | number)[]
+type KvEntry = { key: KvKey; value: unknown; versionstamp: string | null }
+type KvAtomic = {
+  check(...c: { key: KvKey; versionstamp: string | null }[]): KvAtomic
+  set(key: KvKey, value: unknown): KvAtomic
+  delete(key: KvKey): KvAtomic
+  commit(): Promise<{ ok: boolean }>
+}
+type DenoKv = {
+  get(key: KvKey): Promise<KvEntry>
+  list(selector: { prefix: KvKey; start?: KvKey; end?: KvKey }, options?: { reverse?: boolean }): AsyncIterable<KvEntry>
+  atomic(): KvAtomic
+  delete(key: KvKey): Promise<void>
+  close(): void
+}
+
+/**
+ * V8's serialization of a string, the only kind of value DefeatDB keeps in Deno KV. Bun has no V8 to serialize
+ * with, and Node's refuses what a newer Deno wrote (format 16): read on its own, the string is the same.
+ */
+const v8String = {
+  encodeV8: (s: unknown): Uint8Array => {
+    const text = String(s)
+    // one byte a character when every one fits (Latin-1), two otherwise (UTF-16), as V8 does
+    const wide = /[\u0100-\uffff]/.test(text)
+    const varint: number[] = []
+    for (let n = text.length * (wide ? 2 : 1); ; n >>>= 7) {
+      if (n < 0x80) {
+        varint.push(n)
+        break
+      }
+      varint.push((n & 0x7f) | 0x80)
+    }
+    const head = [0xff, 0x0f, wide ? 0x63 : 0x22, ...varint]
+    const out = new Uint8Array(head.length + text.length * (wide ? 2 : 1))
+    out.set(head)
+    if (!wide) for (let i = 0; i < text.length; i++) out[head.length + i] = text.charCodeAt(i)
+    else
+      for (let i = 0; i < text.length; i++) {
+        const c = text.charCodeAt(i)
+        out[head.length + 2 * i] = c & 0xff
+        out[head.length + 2 * i + 1] = c >> 8
+      }
+    return out
+  },
+  decodeV8: (b: Uint8Array): unknown => {
+    let i = 2
+    while (b[i] === 0) i++ // padding
+    const tag = b[i++]
+    let n = 0
+    for (let shift = 0; ; shift += 7) {
+      const byte = b[i++] as number
+      n += (byte & 0x7f) * 2 ** shift
+      if (byte < 0x80) break
+    }
+    const body = b.subarray(i, i + n)
+    if (tag === 0x22) {
+      let s = ""
+      for (const c of body) s += String.fromCharCode(c)
+      return s // Latin-1
+    }
+    if (tag === 0x53) return new TextDecoder().decode(body)
+    if (tag === 0x63) return new TextDecoder("utf-16le").decode(body)
+    throw new DefeatError("Deno KV: this value was not written by DefeatDB")
+  },
+}
+
+const openDenoKv = async (url: string): Promise<DenoKv> => {
+  const path = url.slice(url.indexOf(":") + 1) || undefined
+  const deno = (globalThis as { Deno?: { openKv?: (path?: string) => Promise<DenoKv> } }).Deno
+  if (deno?.openKv) return deno.openKv(path)
+  if (deno)
+    throw new DefeatError('Deno KV is unstable in Deno: run with --unstable-kv, or add "kv" to "unstable" in deno.json')
+  if (!path) throw new DefeatError("Outside Deno, a denokv: URL needs a path, :memory: or a KV Connect URL")
+  const { openKv } = await load("@deno/kv", () => import("@deno/kv"))
+  return openKv(path, v8String) as unknown as Promise<DenoKv>
+}
+
+type KvStored = { v: unknown; k: number; e: number }
+const R = "defeatdb"
+/** Deno KV keeps -0 and 0 apart in keys */
+const part = (n: number) => n + 0
+
+/**
+ * Deno KV (Deno, Deno Deploy, or a local file through @deno/kv). Numeric rows are also indexed by value per
+ * leaderboard, and rows with an expiry by expiry. Writes check the versionstamp they read and retry, so they
+ * are atomic.
+ */
+export class DenoKvBackend implements Backend {
+  /** Deno KV has no rollback: a failed $dbTransaction keeps what it wrote. */
+  readonly transactions = false
+  private readonly ready: Promise<DenoKv>
+
+  constructor(url: string) {
+    this.ready = openDenoKv(url)
+    this.ready.catch(() => {})
+  }
+
+  private static parse(e: KvEntry): KvStored | undefined {
+    return typeof e.value === "string" ? (JSON.parse(e.value) as KvStored) : undefined
+  }
+
+  /** index keys (and values) a stored row or kv entry has */
+  private static indexes(main: KvKey, s: KvStored | undefined): [KvKey, string][] {
+    if (!s) return []
+    const out: [KvKey, string][] = []
+    if (main[1] === "v" && typeof s.v === "number") {
+      const [, , type, name, guild, id] = main as string[]
+      out.push([[R, "z", type, name, guild, part(s.v), id] as KvKey, String(s.e)])
+    }
+    if (s.e) out.push([[R, "x", s.e, ...main.slice(1)], ""])
+    return out
+  }
+
+  /**
+   * Reads the entry at main, lets f decide (undefined: leave it, null: delete, else the new value), and writes
+   * it with its indexes if nothing changed it in between; otherwise tries again.
+   */
+  private async update<T>(main: KvKey, f: (old: KvStored | undefined) => [KvStored | null | undefined, T]): Promise<T> {
+    const kv = await this.ready
+    for (;;) {
+      const entry = await kv.get(main)
+      const old = DenoKvBackend.parse(entry)
+      const [next, result] = f(old)
+      if (next === undefined) return result
+      const fresh = DenoKvBackend.indexes(main, next ?? undefined)
+      const kept = new Set(fresh.map(([k]) => JSON.stringify(k)))
+      const op = kv.atomic().check(entry)
+      for (const [k] of DenoKvBackend.indexes(main, old)) if (!kept.has(JSON.stringify(k))) op.delete(k)
+      for (const [k, v] of fresh) op.set(k, v)
+      if (next) op.set(main, JSON.stringify(next))
+      else op.delete(main)
+      const done = await op.commit().catch((e: unknown) => {
+        // a local file written by several processes or handles at once: wait for the lock, like busy_timeout
+        if (/database is locked/i.test(String(e)))
+          return new Promise<{ ok: false }>((r) => setTimeout(r, 5 + Math.random() * 20, { ok: false }))
+        throw e
+      })
+      if (done.ok) return result
+    }
+  }
+
+  private async *entries(prefix: KvKey, options?: { reverse?: boolean }, start?: KvKey) {
+    yield* (await this.ready).list(start ? { prefix, start } : { prefix }, options)
+  }
+
+  async row(key: Key, now: number): Promise<Row | undefined> {
+    const s = DenoKvBackend.parse(await (await this.ready).get([R, "v", ...key]))
+    if (!s || !alive(s.e, now)) return undefined
+    const [type, name, guild, id] = key
+    return { type, name, guild, id, value: s.v, kind: s.k, expires: s.e }
+  }
+
+  async put(r: Row): Promise<void> {
+    await this.update([R, "v", r.type, r.name, r.guild, r.id], () => [
+      { v: r.value, k: r.kind, e: r.expires },
+      undefined,
+    ])
+  }
+
+  remove(key: Key, now: number): Promise<boolean> {
+    return this.update([R, "v", ...key], (old) => (old && alive(old.e, now) ? [null, true] : [undefined, false]))
+  }
+
+  increment(key: Key, initial: number, amount: number, now: number): Promise<number | undefined> {
+    return this.update([R, "v", ...key], (old): [KvStored | undefined, number | undefined] => {
+      if (!old || !alive(old.e, now)) return [{ v: initial, k: 0, e: 0 }, initial]
+      if (typeof old.v !== "number") return [undefined, undefined]
+      const v = old.v + amount
+      return [{ v, k: 0, e: old.e }, v]
+    })
+  }
+
+  expire(key: Key, expires: number, now: number): Promise<boolean> {
+    return this.update([R, "v", ...key], (old) =>
+      old && alive(old.e, now) ? [{ ...old, e: expires }, true] : [undefined, false],
+    )
+  }
+
+  /** live rows of a leaderboard, best first */
+  private async *ranked(scope: Scope, desc: boolean, now: number) {
+    for await (const e of this.entries([R, "z", ...scope], { reverse: desc })) {
+      if (alive(Number(e.value), now)) yield { id: e.key[6] as string, value: e.key[5] as number }
+    }
+  }
+
+  async leaderboard(scope: Scope, desc: boolean, limit: number, offset: number, now: number) {
+    const rows: { id: string; value: number }[] = []
+    if (limit <= 0) return rows
+    for await (const r of this.ranked(scope, desc, now)) {
+      if (offset > 0) offset--
+      else if (rows.push(r) >= limit) break
+    }
+    return rows
+  }
+
+  async rank(scope: Scope, id: string, value: number, desc: boolean, now: number): Promise<number> {
+    const kv = await this.ready
+    const prefix = [R, "z", ...scope]
+    const at = [...prefix, part(value), id]
+    // the rows ahead, in Deno KV's own key order: before (value, id) ascending, after it descending
+    const ahead = kv.list(desc ? { prefix, start: at } : { prefix, end: at })
+    let n = 0
+    for await (const e of ahead) {
+      if (alive(Number(e.value), now) && !(e.key[5] === part(value) && e.key[6] === id)) n++
+    }
+    return n
+  }
+
+  /** ponytail: walks the whole leaderboard; keep a counter if boards grow past a few hundred thousand rows */
+  async count(scope: Scope, now: number): Promise<number> {
+    let n = 0
+    for await (const _ of this.ranked(scope, false, now)) n++
+    return n
+  }
+
+  async find(filter: Filter, now: number): Promise<Row[]> {
+    const exact = filter.name?.includes("%") ? undefined : filter.name
+    const lead: string[] = []
+    for (const p of [filter.type, exact, filter.guildId, filter.id]) {
+      if (!p) break
+      lead.push(p)
+    }
+    const rows: Row[] = []
+    for await (const e of this.entries([R, "v", ...lead])) {
+      const s = DenoKvBackend.parse(e)
+      const [type, name, guild, id] = e.key.slice(2) as Key
+      const r = s && { type, name, guild, id, value: s.v, kind: s.k, expires: s.e }
+      if (r && alive(r.expires, now) && matches(filter, r)) rows.push(r)
+    }
+    return rows
+  }
+
+  async deleteWhere(filter: Filter, now: number): Promise<number> {
+    let n = 0
+    for (const r of await this.find(filter, now)) if (await this.remove([r.type, r.name, r.guild, r.id], now)) n++
+    return n
+  }
+
+  async wipe(): Promise<void> {
+    const kv = await this.ready
+    let keys: KvKey[] = []
+    const flush = async () => {
+      const op = kv.atomic()
+      for (const k of keys) op.delete(k)
+      await op.commit()
+      keys = []
+    }
+    for await (const e of this.entries([R])) if (keys.push(e.key) >= 100) await flush()
+    await flush()
+  }
+
+  async kvGet(key: string, now: number): Promise<KvRow | undefined> {
+    const s = DenoKvBackend.parse(await (await this.ready).get([R, "k", key]))
+    return s && alive(s.e, now) ? { key, value: s.v, kind: s.k, expires: s.e } : undefined
+  }
+
+  async kvPut(r: KvRow): Promise<void> {
+    await this.update([R, "k", r.key], () => [{ v: r.value, k: r.kind, e: r.expires }, undefined])
+  }
+
+  kvDelete(key: string): Promise<boolean> {
+    return this.update([R, "k", key], (old) => (old ? [null, true] : [undefined, false]))
+  }
+
+  async kvList(prefix: string, now: number): Promise<KvRow[]> {
+    const rows: KvRow[] = []
+    for await (const e of this.entries([R, "k"], undefined, [R, "k", prefix])) {
+      const key = e.key[2] as string
+      if (!key.startsWith(prefix)) break
+      const s = DenoKvBackend.parse(e)
+      if (s && alive(s.e, now)) rows.push({ key, value: s.v, kind: s.k, expires: s.e })
+    }
+    return rows
+  }
+
+  async sweep(now: number): Promise<void> {
+    const kv = await this.ready
+    for await (const e of this.entries([R, "x"])) {
+      const expires = e.key[2] as number
+      if (expires > now) return
+      const main = [R, ...e.key.slice(3)]
+      const dropped = await this.update(main, (old) => (old?.e === expires ? [null, true] : [undefined, false]))
+      // an index entry left behind by a row that changed since
+      if (!dropped) await kv.delete(e.key)
+    }
+  }
+
+  transaction<T>(fn: () => MaybePromise<T>, outcome: TxOutcome = {}): Promise<T> {
+    return noRollback(fn, outcome)
+  }
+
+  async close(): Promise<void> {
+    ;(await this.ready.catch(() => undefined))?.close()
+  }
+}
+
 export const openUrl = (url: string): Backend => {
   const scheme = url.slice(0, Math.max(0, url.indexOf(":")))
   if (scheme === "postgres" || scheme === "postgresql") return new SqlBackend(url, "pg")
   if (scheme === "mysql" || scheme === "mariadb") return new SqlBackend(url, "mysql")
   if (scheme === "libsql" || scheme === "file") return new SqlBackend(url, "sqlite")
   if (scheme === "mongodb" || scheme === "mongodb+srv") return new MongoBackend(url)
+  if (scheme === "redis" || scheme === "rediss") return new RedisBackend(url)
+  if (scheme === "denokv") return new DenoKvBackend(url)
   throw new DefeatError(
-    `Unsupported database URL scheme "${scheme}", use postgres://, mysql://, mariadb://, libsql://, file: or mongodb://`,
+    `Unsupported database URL scheme "${scheme}", use postgres://, mysql://, mariadb://, libsql://, file:, mongodb://, redis:// or denokv:`,
   )
 }
