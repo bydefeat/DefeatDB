@@ -1,6 +1,18 @@
-# @bydefeat/defeat.db
+<p align="center">
+  <img src=".github/icon.svg" alt="DefeatDB" width="128" height="128">
+</p>
 
-The official database extension for [DefeatScript](https://github.com/bydefeat/DefeatScript).
+<h1 align="center">@bydefeat/defeat.db</h1>
+
+<p align="center">
+  The official database extension for <a href="https://github.com/bydefeat/DefeatScript">DefeatScript</a>.
+</p>
+
+<p align="center">
+  <a href="https://docs.defeat.vn/defeat-db">Documentation</a> ·
+  <a href="https://www.npmjs.com/package/@bydefeat/defeat.db">npm</a> ·
+  <a href="CHANGELOG.md">Changelog</a>
+</p>
 
 - Native SQLite: `bun:sqlite` on Bun, `node:sqlite` on Node 22.13+ and Deno 2. No ORM, no extra dependencies.
 - PostgreSQL, MySQL, MariaDB, libSQL/Turso, MongoDB, Redis and Deno KV with the same functions, chosen by a URL.
