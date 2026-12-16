@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 1.1.0
 
 - MariaDB: `mariadb://` URLs, or a `mysql://` URL to a MariaDB server, recognized by its version (upserts use `VALUES()` there).
 - libSQL and Turso: `libsql://` (with `?authToken=`) and local `file:` URLs, through the optional peer `@libsql/client`. Asynchronous, with the same transactions and savepoints as the other SQL databases.
