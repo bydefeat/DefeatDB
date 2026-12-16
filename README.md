@@ -9,6 +9,12 @@
 </p>
 
 <p align="center">
+  <a href="https://www.npmjs.com/package/@bydefeat/defeat.db"><img alt="npm version" src="https://img.shields.io/npm/v/%40bydefeat%2Fdefeat.db?style=for-the-badge&labelColor=18181b&color=00a650&logo=npm&label=npm"></a>
+  <a href="LICENSE"><img alt="License" src="https://img.shields.io/github/license/bydefeat/DefeatDB?style=for-the-badge&labelColor=18181b&color=71717a"></a>
+  <a href="https://discord.defeat.vn"><img alt="Discord" src="https://img.shields.io/badge/Discord-Join%20us-5865F2?style=for-the-badge&labelColor=18181b&logo=discord&logoColor=white"></a>
+</p>
+
+<p align="center">
   <a href="https://docs.defeat.vn/defeat-db">Documentation</a> ·
   <a href="https://www.npmjs.com/package/@bydefeat/defeat.db">npm</a> ·
   <a href="CHANGELOG.md">Changelog</a>
