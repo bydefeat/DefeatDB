@@ -1,8 +1,5 @@
 name: Release
 
-# Every push to main whose package.json version has no v<version> tag yet is released: tested,
-# built and tagged with a GitHub release (notes from CHANGELOG.md). A version not on npm yet is published
-# (trusted publishing, or the NPM_TOKEN secret), even if it was tagged earlier.
 on:
   push:
     branches: [main]
@@ -10,7 +7,6 @@ on:
 
 permissions:
   contents: write
-  # npm trusted publishing (OIDC), once it is set up for the package on npmjs.com
   id-token: write
 
 concurrency:
@@ -47,7 +43,6 @@ jobs:
           new=true
           gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/v$version" >/dev/null 2>&1 && new=false
           echo "new=$new" >> "$GITHUB_OUTPUT"
-          # npm is published on its own: a version tagged before publishing could work is published by a later run
           publish=true
           npm view "$(node -p 'require("./package.json").name')@$version" version >/dev/null 2>&1 && publish=false
           echo "publish=$publish" >> "$GITHUB_OUTPUT"
@@ -83,7 +78,6 @@ jobs:
       - name: Publish to npm
         if: steps.version.outputs.publish == 'true'
         working-directory: DefeatDB
-        # trusted publishing (no token) once it is set up on npmjs.com, else the NPM_TOKEN secret
         run: |
           npm install -g npm@latest
           if npm publish --access public; then exit 0; fi

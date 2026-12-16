@@ -203,7 +203,6 @@ for (const [label, target] of BACKENDS) {
         const rollsBack = (db.backend as { transactions?: boolean }).transactions !== false
         if (rollsBack) expect(await db.has("custom", "a", "1")).toBe(false)
         await Bun.sleep(10)
-        // without transactions (MongoDB on a standalone server) the writes stayed, and so did their events
         const stayed = rollsBack ? [] : [["a"], ["b"]]
         expect(seen).toEqual(stayed)
         await exec("$dbTransaction[$setVar[c;1;1]]")
@@ -336,7 +335,6 @@ for (const [label, target] of BACKENDS) {
         expect((await db.find({ name: "pts" })).map((r) => r.id)).toEqual(["a", "c", "d"])
         expect(await db.kvList("k:", false)).toEqual([["k:y", 2]])
         await db.sweep()
-        // gone from storage, not only hidden: asked as of time 0 they would still be live
         expect(await db.backend.row(["user", "pts", "", "b"], 0)).toBeUndefined()
         expect(await db.backend.kvGet("k:x", 0)).toBeUndefined()
         expect(await db.count("user", "pts")).toBe(3)
@@ -585,7 +583,6 @@ describe("review fixes", () => {
   test("concurrent cooldowns on an async backend let exactly one run through", async () => {
     const sqlite = new DefeatDB({ path: ":memory:" })
     opened.push(sqlite)
-    // the same backend, but every call resolves on a later tick like a network database would
     const slow = new Proxy(sqlite.backend, {
       get(target, key, receiver) {
         const v = Reflect.get(target, key, receiver)
@@ -627,7 +624,6 @@ describe("sandbox tenants", () => {
     expect(await exec("$getUserVar[coins;;none]|$getGlobalVar[motd;none]|$getVar[x;a;none]|$getUserVar[n]", "g1")).toBe(
       "10|hi|1|5",
     )
-    // outside the sandbox the framework still sees everything
     expect((await db.find()).length).toBe(4)
   })
 
@@ -711,7 +707,6 @@ describe("transactions: what outlives them", () => {
     })
     const conn = { ...handle("conn"), release: () => log.push("released") }
     const pool = { ...handle("pool"), reserve: async () => conn, close: async () => {} }
-    // a backend on a fake pool: no database server needed
     const backend = Object.assign(Object.create(SqlBackend.prototype), {
       tx: new AsyncLocalStorage(),
       ready: Promise.resolve(pool),
@@ -801,7 +796,6 @@ describe("sandbox: events and schedules", () => {
 })
 
 describe("second review", () => {
-  /** A SqlBackend on a fake pool that answers every query after a tick, logging the first words of each. */
   const fakeSql = (hook?: (name: string, sql: string) => Promise<void> | void) => {
     const log: string[] = []
     const handle = (name: string) => ({
@@ -875,7 +869,6 @@ describe("second review", () => {
     })
     let late: Promise<unknown> | undefined
     const write = () => {
-      // starts once the transaction's code is done, while its COMMIT runs
       late = new Promise((r) => setTimeout(r, 5)).then(() => db.set("global", "x", "", 1)).catch((e) => e)
     }
     await fails(() => db.transaction(async () => write())).toThrow("serialization failure")
@@ -886,7 +879,6 @@ describe("second review", () => {
     log.length = 0
     await db.transaction(async () => write())
     expect(await late).toBeUndefined()
-    // after COMMIT held, the late write is an ordinary one, on the pool, after the connection's COMMIT
     expect(log.indexOf("conn: COMMIT")).toBeLessThan(log.findIndex((l) => l.startsWith("pool:")))
     expect(log.filter((l) => l.startsWith("conn:") && !l.includes("COMMIT") && !l.includes("START"))).toEqual([])
   })
@@ -896,15 +888,12 @@ describe("second review", () => {
     await db.transaction(async () => {
       let late: Promise<unknown> = Promise.resolve()
       await db.transaction(async () => {
-        // one it does not wait for: the savepoint waits for it before its RELEASE
         void db.transaction(async () => {
           await new Promise((r) => setTimeout(r, 10))
           await db.set("global", "a", "", 1)
         })
-        // one that queues behind that RELEASE: once it holds, it takes its turn on the outer transaction
         late = new Promise((r) => setTimeout(r, 5)).then(() => db.transaction(() => db.set("global", "b", "", 2)))
       })
-      // and one more on the outer transaction at the same time: the two must not interleave
       await Promise.all([late, db.transaction(() => db.set("global", "c", "", 3))])
     })
     const sp = log.filter((l) => l.includes("SAVEPOINT"))
@@ -1046,7 +1035,6 @@ describe("tenant keys and expired kv", () => {
 describe("third review", () => {
   const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms))
 
-  /** A SqlBackend on a fake pool that answers after a tick, logging the first words and the variable name. */
   const fake = async (mysql = false) => {
     const log: string[] = []
     const handle = (name: string) => ({
@@ -1076,7 +1064,6 @@ describe("third review", () => {
     return { db, log, events, backend }
   }
 
-  /** A MongoBackend on stub collections: every write succeeds, nothing is ever found. */
   const fakeMongo = (transactions: boolean) => {
     const cursor = { sort: () => cursor, skip: () => cursor, limit: () => cursor, toArray: async () => [] }
     const collection = new Proxy(
@@ -1122,7 +1109,6 @@ describe("third review", () => {
           () => "ok",
           (e) => e,
         )
-        // fails once the nested one runs its savepoint
         const failFast = sleep(3).then(() => {
           throw new Error("fail fast")
         })
@@ -1200,7 +1186,6 @@ describe("third review", () => {
       backend.deadlockTimeout = 30
       await fails(() =>
         db.transaction(async () => {
-          // started from the outer transaction, so it queues behind the nested one below, which waits for it
           const job = (async () => {
             await sleep(5)
             if (mysql) await db.increment("global", "n")
@@ -1335,10 +1320,8 @@ describe("third review", () => {
       await fails(() => exec("$setGlobalVar[c;1]", "g1")).toThrow(/sandbox quota/)
       await fails(() => exec("$incrementVar[user;n]", "g1")).toThrow(/sandbox quota/)
       await fails(() => exec("$guildCooldown[raid;1d]", "g1")).toThrow(/sandbox quota/)
-      // overwriting takes no new key, and another guild has a budget of its own
       expect(await exec("$setUserVar[a;2]$getUserVar[a]", "g1")).toBe("2")
       expect(await exec("$setGlobalVar[c;1]$getGlobalVar[c]", "g2")).toBe("1")
-      // deleting frees room
       expect(await exec("$deleteVar[b;x]$setGlobalVar[c;1]$getGlobalVar[c]", "g1")).toBe("true1")
       client.destroy()
     })

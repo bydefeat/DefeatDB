@@ -36,7 +36,6 @@ for (const [label, options] of targets) {
   assert.equal(await ext.db.import(backup), 4)
   assert.equal(await exec("$getUserVar[coins]"), "10")
   if (label === "sqlite") assert.equal(ext.db.get("user", "coins", "u1"), 10)
-  // node:sqlite stores every number as REAL: a value filter still matches it as written
   assert.equal((await ext.db.find({ value: "10" })).length, 1)
   assert.equal(await ext.db.deleteWhere({ value: "10" }), 1)
   await exec("$wipeDB")

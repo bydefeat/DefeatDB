@@ -63,9 +63,7 @@ export type DBEvent = "variableCreate" | "variableUpdate" | "variableDelete"
 export const DB_EVENTS: DBEvent[] = ["variableCreate", "variableUpdate", "variableDelete"]
 export type DBRecord = { type: VarType; name: string; id: string; guildId: string; value: Value; expires: number }
 export type Change = Omit<DBRecord, "expires">
-/** tenant: the sandbox tenant whose code made the change, so handlers of the event run as that tenant. */
 export type Listener = (event: DBEvent, data: Change, old?: Change, tenant?: Tenant) => void
-/** bigint: the value is a bigint written as a string, since JSON has none (backups without it import as before) */
 export type Backup = {
   version: 1
   vars: (DBRecord & { bigint?: true })[]
@@ -123,24 +121,16 @@ const coerce = (type: ValueType, name: string, v: Value): Value => {
   }
 }
 
-/** Partition of rows that belong to no guild (user, global, custom...) for one sandbox tenant. */
 const TENANT_PART = "@tenant:"
 
-/**
- * A tenant's name in keys, as DefeatScript's tenantKey gives it: its guild, or for a DM its channel
- * (each DM is a tenant of its own), so the client's tenant store and these partitions line up.
- */
 const keyOf = (tenant: Tenant): string => {
   const dm = (tenant as Tenant & { dm?: string }).dm
   return tenant.guild ?? (dm ? `dm-${dm}` : "dm")
 }
 const VAR_KEY = /^var:(user|guild|global):([^:]*):([\s\S]*)$/
 const whole = (n: number) => Math.min(Number.MAX_SAFE_INTEGER, Math.max(0, Math.trunc(n) || 0))
-/** A time in whole ms that every database stores exactly (PostgreSQL and MySQL as BIGINT). */
 const time = (t: number) => Math.max(-Number.MAX_SAFE_INTEGER, Math.min(Number.MAX_SAFE_INTEGER, Math.round(t) || 0))
-/** When a TTL from now runs out, 0 for none; a TTL too long to store is as good as none running out. */
 const expiry = (ttl: number, now = Date.now()) => (ttl > 0 ? time(now + ttl) : 0)
-/** A value as a backup holds it: bigints as tagged strings, so they survive JSON. */
 const backupValue = (v: Value): { value: Value; bigint?: true } =>
   typeof v === "bigint" ? { value: String(v), bigint: true } : { value: v }
 const restored = (r: { value: Value; bigint?: unknown }): Value =>
@@ -169,68 +159,44 @@ const seq = <T>(items: readonly T[], f: (item: T) => MaybePromise<unknown>, i = 
 
 type Pending = [DBEvent, Change, Change | undefined, Tenant | undefined]
 
-/** The most a sandbox tenant's data in DefeatDB may take: the client's store limits. */
 export type StoreLimits = { storeKeys: number; storeBytes: number }
 
-/** A tenant's stored keys and bytes, as last counted and kept up to date since. */
 interface Usage {
   keys: number
   bytes: number
-  /** what writes in flight may add, held for them so concurrent writes cannot all pass */
   heldKeys: number
   heldBytes: number
-  /** when it was last counted from the database, 0 before */
   at: number
-  /** the count in flight, and what writes added while it ran (it may have missed them) */
   counting?: Promise<void>
   since?: { keys: number; bytes: number }
 }
 
-/** How often at most a tenant's use is counted again before a write is refused (expired rows go uncounted). */
 const RECOUNT_MS = 5_000
 
-/** Bytes of a value as JSON text, as the client's store counts them. */
 const jsonSize = (v: Value): number =>
   JSON.stringify(v, (_, x) => (typeof x === "bigint" ? x.toString() : x))?.length ?? 0
 const rowSize = (type: VarType, name: string, id: string, value: Value): number =>
   type.length + name.length + id.length + 2 + jsonSize(value)
 
-/** One transaction, or a nested one inside it, as code running inside it sees it. */
 interface TxState {
-  /**
-   * Events of its writes, waiting for it to commit. Then they go to the transaction it is nested in, or
-   * fire if it was the outermost; if it rolls back they are dropped, and nobody else's with them.
-   */
   pending: Pending[]
-  /** this transaction rolled back or refused its code: anything still running from it must not write */
   aborted: boolean
-  /** over: events of code it started that outlives it go where its own went */
   done: boolean
   parent?: TxState
 }
 
 const abortedChain = (tx: TxState | undefined): boolean => !!tx && (tx.aborted || abortedChain(tx.parent))
-/** The innermost transaction of tx's chain still running, which events of code in tx wait in. */
 const collecting = (tx: TxState | undefined): TxState | undefined => (!tx?.done ? tx : collecting(tx.parent))
 
 export class DefeatDB {
   readonly backend: Backend
   readonly variables = new Map<string, VarSpec>()
   readonly listeners = new Set<Listener>()
-  /**
-   * Told of an error a listener threw. The change it was told of was made all the same, and the other
-   * listeners and events still run. The extension reports them to the client; otherwise console.error.
-   */
   onError: (error: unknown) => void = (error) => console.error(error)
   private readonly queue = new AsyncLocalStorage<TxState>()
   private readonly sweeper: ReturnType<typeof setInterval>
-  /**
-   * Under sandbox: what each tenant's variables and key-value entries (cooldowns) may take, a budget of their
-   * own next to the client's store. Set by the extension from the client's tenantLimits; undefined: no limit.
-   */
   limits?: StoreLimits
   private readonly usage = new Map<string, Usage>()
-  /** Runs fn outside any transaction: a tenant's use is counted from what is committed. */
   private readonly detached = AsyncResource.bind(<T>(fn: () => T): T => fn())
 
   constructor(options: DefeatDBOptions = {}) {
@@ -277,7 +243,6 @@ export class DefeatDB {
 
   private emit(event: DBEvent, data: Change, old?: Change): void {
     const tx = this.queue.getStore()
-    // the write belongs to a transaction that rolled back: it did not happen, so neither did its event
     if (abortedChain(tx)) return
     const tenant = currentTenant()
     const shown = (c: Change): Change => ({ ...c, guildId: c.guildId.startsWith(TENANT_PART) ? "" : c.guildId })
@@ -287,7 +252,6 @@ export class DefeatDB {
     else this.fire([item])
   }
 
-  /** Tells every listener of the events, in order; one that throws is reported and the rest still run. */
   private fire(events: Pending[]): void {
     for (const [event, data, old, tenant] of events)
       for (const l of this.listeners) {
@@ -301,7 +265,6 @@ export class DefeatDB {
       }
   }
 
-  /** A transaction is over and its writes stayed: its events go to the one it is nested in, or fire. */
   private deliver(tx: TxState): void {
     const events = tx.pending.splice(0)
     if (abortedChain(tx.parent)) return
@@ -310,11 +273,6 @@ export class DefeatDB {
     else this.fire(events)
   }
 
-  /**
-   * The partition a row is stored under. Under a sandbox tenant, rows of no guild go to a partition of the
-   * tenant's own, and a guild partition must be the tenant's guild: one guild's script never reaches
-   * another guild's data, its user and global variables included.
-   */
   private part(guild: string): string {
     const tenant = currentTenant()
     if (!tenant) return guild
@@ -324,27 +282,22 @@ export class DefeatDB {
     return guild
   }
 
-  /** Under a sandbox tenant, key-value entries live under the same prefix the client's tenant store uses. */
   private kvKey(key: string): [string, number] {
     const tenant = currentTenant()
     if (!tenant) return [key, 0]
-    // always prefixed, like the client's tenant store: a key that looks prefixed already is still the tenant's own
     const prefix = `tenant:${keyOf(tenant)}:`
     return [prefix + key, prefix.length]
   }
 
-  /** Refuses database-wide operations inside a sandboxed run. */
   private whole(what: string): void {
     if (currentTenant()) throw new DefeatError(`${what} works on the whole database, which a sandboxed script cannot`)
   }
 
-  /** Refuses writes from code a failed transaction started, which would otherwise land outside it. */
   private writable(): void {
     if (abortedChain(this.queue.getStore()))
       throw new DefeatError("This write belongs to a transaction that was rolled back, so it was not made")
   }
 
-  /** The current sandbox tenant and its use, when its data is limited. */
   private quota(): { tenant: Tenant; usage: Usage; limits: StoreLimits } | undefined {
     const tenant = currentTenant()
     const limits = this.limits
@@ -354,7 +307,6 @@ export class DefeatDB {
     const key = keyOf(tenant)
     let usage = this.usage.get(key)
     if (!usage) {
-      // forget the oldest tenants first: one entry per DM channel ever seen must not pile up
       if (this.usage.size >= 10_000)
         for (const [k, u] of this.usage) if (!u.heldKeys && this.usage.delete(k) && this.usage.size < 9_000) break
       usage = { keys: 0, bytes: 0, heldKeys: 0, heldBytes: 0, at: 0 }
@@ -363,7 +315,6 @@ export class DefeatDB {
     return { tenant, usage, limits }
   }
 
-  /** Counts a tenant's rows, in its partitions, and key-value entries, under its prefix, from the database. */
   private countUsage(tenant: Tenant, u: Usage): MaybePromise<void> {
     if (u.counting) return u.counting
     const name = keyOf(tenant)
@@ -398,7 +349,6 @@ export class DefeatDB {
     return u.counting
   }
 
-  /** Records a change of the current tenant's use that was made. */
   private used(keys: number, bytes: number): void {
     const q = this.quota()
     if (!q?.usage.at) return
@@ -411,11 +361,6 @@ export class DefeatDB {
     }
   }
 
-  /**
-   * Holds room for a write of the current tenant that adds keys and bytes, or refuses it once the tenant's
-   * data would go over its limits (counted again first, at most every few seconds, so expired data frees
-   * its room). The returned function is called with whether the write was made.
-   */
   private reserve(keys: number, size: () => number): MaybePromise<((made: boolean) => void) | undefined> {
     const q = this.quota()
     if (!q) return undefined
@@ -445,10 +390,8 @@ export class DefeatDB {
     })
   }
 
-  /** Runs a write that changes the current tenant's use by keys and size() bytes, within its limits. */
   private within<T>(keys: number, size: () => number, write: () => MaybePromise<T>): MaybePromise<T> {
     return then(this.reserve(keys, size), (held) => {
-      // the transaction may have rolled back while the room was looked for
       this.writable()
       return attempt(
         write,
@@ -477,12 +420,8 @@ export class DefeatDB {
       },
       (e) => {
         tx.done = true
-        // without a rollback (MongoDB on a standalone server, or nested there) its writes stayed: so do their
-        // events, and code it started may go on writing like the rest of the code around it
         if (outcome.rolledBack === false) this.deliver(tx)
         else {
-          // a nested transaction rolls back to its savepoint only and the outer one may still commit, but
-          // code the failed one started must not write into the outer one
           tx.pending.length = 0
           tx.aborted = true
         }
@@ -532,7 +471,6 @@ export class DefeatDB {
     const v = spec ? coerce(spec.type, name, value) : value
     const [stored, kind] = encode(v)
     return then(this.old(type, name, id, guild), (old) => {
-      // the transaction may have rolled back while the old value was read
       this.writable()
       const size = () => rowSize(type, name, id, v) - (old ? rowSize(type, name, id, decode(old.value, old.kind)) : 0)
       return then(
@@ -580,7 +518,6 @@ export class DefeatDB {
         ),
         (n) => {
           if (n === undefined) throw new DefeatError(`Variable "${name}" does not hold a number`)
-          // a number that grew or shrank by a few digits: counted, not checked
           if (this.quota()) this.used(0, size(n) - (old ? size(decode(old.value, old.kind)) : size(initial)))
           this.changed(type, name, id, guild, n, old)
           return n
@@ -646,8 +583,6 @@ export class DefeatDB {
   find(filter: Filter = {}): MaybePromise<DBRecord[]> {
     const tenant = currentTenant()
     if (!tenant) return then(this.backend.find(filter, Date.now()), (rows) => rows.map(this.toRecord))
-    // a tenant sees its own rows only, its no-guild partition shown as no guild
-    // each partition is queried on its own, so the database filters by its index instead of this process
     const own = this.part("")
     const { guildId, ...rest } = filter
     const partitions = guildId
@@ -684,7 +619,6 @@ export class DefeatDB {
   }
 
   bulkSet(type: VarType, name: string, entries: [string, Value][], guild = ""): MaybePromise<number> {
-    // a global variable has no ID: each entry would be a row nothing reads
     if (type === "global" && entries.some(([id]) => id !== ""))
       throw new DefeatError(
         "$bulkSetVar sets a variable for many IDs, and global variables have none: use $setGlobalVar",
@@ -700,12 +634,8 @@ export class DefeatDB {
   wipe(): MaybePromise<void> {
     this.writable()
     if (!currentTenant()) return this.backend.wipe()
-    // a tenant's wipe removes its own variables and key-value entries only
     return then(this.deleteWhere(), () => then(this.kvList(""), (rows) => seq(rows, ([key]) => this.kvDelete(key))))
   }
-
-  // The kv functions confine a sandbox tenant to its own prefix. store does not: the client hands each
-  // tenant a store that already prefixes its keys, and its own entries (schedules) belong to no tenant.
 
   kvGet(key: string, scoped = true): MaybePromise<Value | undefined> {
     if (scoped) [key] = this.kvKey(key)
@@ -729,7 +659,6 @@ export class DefeatDB {
     this.writable()
     let cut = 0
     if (scoped) [key, cut] = this.kvKey(key)
-    // an entry past its expiry is gone already: it is cleared, but did not exist to delete
     return then(this.backend.kvGet(key, Date.now()), (live) =>
       then(this.backend.kvDelete(key), (deleted) => {
         const gone = deleted && live !== undefined && live !== null
@@ -1064,7 +993,6 @@ export function functions(db: DefeatDB): FunctionDef[] {
     })
 
   const locks = new Map<string, Promise<unknown>>()
-  /** Runs fn after every earlier fn for the same key has settled; synchronous when nothing is queued. */
   const exclusive = <T>(key: string, fn: () => T | Promise<T>): T | Promise<T> => {
     const prev = locks.get(key)
     const result = prev ? prev.then(fn, fn) : fn()
@@ -1086,8 +1014,6 @@ export function functions(db: DefeatDB): FunctionDef[] {
       return `cd:${[name, lower, ...(type === "member" ? [guild, id] : [id])].join("_")}`
     }
     const left = (k: string) => then(db.kvGet(k), (v) => Math.max(0, Number(v ?? 0) - Date.now()))
-    // check and set as one step per key: with an async backend two runs could otherwise both see no
-    // cooldown and both pass (it does not cover several processes sharing one database)
     const claim = (k: string, ms: () => number) =>
       exclusive(k, () =>
         then(left(k), (remaining) => (remaining > 0 ? remaining : then(db.kvSet(k, Date.now() + ms(), ms()), () => 0))),
@@ -1238,7 +1164,6 @@ export function functions(db: DefeatDB): FunctionDef[] {
         name: "$deleteRecords",
         args: [opt(), opt(), typed().optional(), opt(), opt()],
         run: (_ctx, name, id, type, value, guildId) => {
-          // every filter empty (often a variable that happened to be empty) would delete every record
           if (![name, id, type, value, guildId].some(Boolean))
             throw new DefeatError("$deleteRecords needs at least one filter, use $wipeDB to delete everything")
           return db.deleteWhere({ name, id, type: type as VarType | undefined, value, guildId })
@@ -1282,11 +1207,7 @@ export function defeatDB(options: DefeatDBOptions = {}): Extension & { db: Defea
       store: db.store,
       setup(client: DefeatClient) {
         db.onError = (error) => client.report(error)
-        // a guild's variables and cooldowns count against limits of their own, as large as its store's
         if (client.options.sandbox) db.limits = client.quotas.limits
-        // handlers of a change run as the sandbox tenant whose code made it, not as whatever guild the
-        // change's fields suggest. A change made by the bot's own code (no tenant) runs as the guild it
-        // belongs to; one of no guild belongs to no tenant, so no sandboxed handler may see it.
         db.listeners.add((event, data, old, tenant) => {
           if (client.options.sandbox && !tenant) {
             if (!data.guildId) return
@@ -1299,10 +1220,6 @@ export function defeatDB(options: DefeatDBOptions = {}): Extension & { db: Defea
   }
 }
 
-/**
- * The extension's functions for tools such as the language server, from an in-memory database: no file is
- * opened. Bots use defeatDB().
- */
 export const definitions = (): Extension => {
   const ext = defeatDB({ path: ":memory:" })
   void ext.db.close()

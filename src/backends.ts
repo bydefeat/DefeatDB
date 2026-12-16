@@ -32,7 +32,6 @@ export type KvRow = { key: string; value: unknown; kind: number; expires: number
 export interface Backend {
   row(key: Key, now: number): MaybePromise<Row | undefined>
   put(row: Row): MaybePromise<void>
-  /** removes a live row only: an expired one is already gone as far as callers can tell */
   remove(key: Key, now: number): MaybePromise<boolean>
   increment(key: Key, initial: number, amount: number, now: number): MaybePromise<number | undefined>
   expire(key: Key, expires: number, now: number): MaybePromise<boolean>
@@ -53,16 +52,10 @@ export interface Backend {
   kvDelete(key: string): MaybePromise<boolean>
   kvList(prefix: string, now: number): MaybePromise<KvRow[]>
   sweep(now: number): MaybePromise<void>
-  /**
-   * Runs fn in a transaction, nested in the current one if there is one. When fn fails and the writes it made
-   * were not undone (no transactions on this server, or a nested transaction without savepoints), the backend
-   * sets outcome.rolledBack to false: they stay, so their events still fire.
-   */
   transaction<T>(fn: () => MaybePromise<T>, outcome?: TxOutcome): MaybePromise<T>
   close(): MaybePromise<void>
 }
 
-/** What became of a transaction that failed: rolledBack false when its writes stayed. */
 export type TxOutcome = { rolledBack?: boolean }
 
 const sqlite = ("Bun" in globalThis ? await import("bun:sqlite") : await import("node:sqlite")) as unknown as {
@@ -79,17 +72,12 @@ const LIVE = "(expires = 0 OR expires > ?)"
 const KEY = "type = ? AND name = ? AND guild = ? AND id = ?"
 const EXPIRED = "expires != 0 AND expires <= ?"
 
-/**
- * The number a value filter names, if it is written as one: it matches numeric values by value, since JS and
- * the databases print some numbers differently (1/3, 1e21, 1.5e-7).
- */
 export const filterNumber = (v: string): number | undefined => {
   if (!/^-?(\d+(\.\d*)?|\.\d+)(e[+-]?\d+)?$/i.test(v)) return undefined
   const n = Number(v)
   return Number.isFinite(n) ? n : undefined
 }
 
-/** valueNum: the value as a number, NULL unless it is one */
 const where = (f: Filter, now: number, valueText: string, valueNum: string, fold = false): [string, unknown[]] => {
   const like = (col: string) => (fold ? `LOWER(${col}) LIKE LOWER(?)` : `${col} LIKE ?`)
   const parts = [LIVE]
@@ -114,9 +102,7 @@ const where = (f: Filter, now: number, valueText: string, valueNum: string, fold
 }
 
 const NUMERIC = "typeof(value) IN ('integer','real')"
-/** value if it is a number, NULL otherwise */
 const SQLITE_NUM = `CASE WHEN ${NUMERIC} THEN value END`
-/** value as text, a whole REAL as an integer: node:sqlite stores every JS number as REAL (5 → 5.0) */
 const SQLITE_TEXT =
   "CASE WHEN typeof(value) = 'real' AND value = CAST(value AS INTEGER) THEN CAST(CAST(value AS INTEGER) AS TEXT) ELSE CAST(value AS TEXT) END"
 const UPSERT_VAR =
@@ -321,7 +307,6 @@ const unsafePool = (sql: Unsafe, close: () => Promise<unknown>): Pool => {
 
 type MysqlQueryable = { query(q: string, p: unknown[]): Promise<[unknown, unknown]> }
 
-/** pg: PostgreSQL; mysql: MySQL and MariaDB; sqlite: libSQL (Turso or a local file) */
 export type Dialect = "pg" | "mysql" | "sqlite"
 
 type LibsqlResult = { rows: ArrayLike<unknown>[]; columns: string[]; rowsAffected: number }
@@ -340,7 +325,6 @@ const libsqlPool = async (url: string): Promise<Pool> => {
     }
   return {
     query: wrap(client as unknown as LibsqlRunner),
-    // a remote libSQL server keeps no state between requests: BEGIN only holds inside a transaction stream
     reserve: async () => {
       let tx: LibsqlTx | undefined
       return {
@@ -409,7 +393,6 @@ const schema = (dialect: Dialect): string[] => {
   ]
 }
 
-/** The inserted value of column c in ON DUPLICATE KEY UPDATE: MariaDB has no row alias (AS x), only VALUES(c). */
 const inserted = (mariadb: boolean, c: string) => (mariadb ? `VALUES(${c})` : `x.${c}`)
 
 const upsert = (dialect: Dialect, mariadb: boolean, table: string, cols: string[], keys: string[]): string => {
@@ -425,33 +408,16 @@ const split = (v: unknown): [unknown, unknown] => (typeof v === "number" ? [null
 const fromSql = <T extends { value: unknown; kind: number; expires: number }>(r: Record<string, unknown>): T =>
   ({ ...r, value: r.num ?? r.value, kind: Number(r.kind), expires: Number(r.expires) }) as unknown as T
 
-/**
- * A transaction's connection or session as code inside it sees it. Code the transaction started can outlive
- * it ($async, timers): once it committed that code writes where the enclosing code does (the pool, or the
- * outer transaction of a savepoint) instead of a connection that may already serve someone else; once it,
- * or any transaction it is nested in, rolled back that code is refused, so its writes never land outside it.
- */
 interface Held<T> {
   handle: T
-  /** committing: its COMMIT (or RELEASE) is in flight, and whether it holds is not known yet */
   state: "open" | "committing" | "committed" | "rolledBack"
-  /** the COMMIT or RELEASE while committing */
   settled?: Promise<unknown>
-  /** the transaction a savepoint is nested in */
   parent?: Held<T>
-  /**
-   * Work on its connection that waits for its turn: nested transactions run one at a time (savepoints on one
-   * connection must not interleave), and its own queries wait while one of them runs, so they never land in
-   * a savepoint that may roll back without them. Its COMMIT or RELEASE waits for all of it.
-   */
   queue?: Promise<unknown>
-  /** entries of queue waiting or running */
   busy?: number
-  /** activity on the connection, shared by a transaction and its savepoints */
   link?: Link
 }
 
-/** When the connection last did something, and how many queries it is running now. */
 type Link = { at: number; running: number }
 
 const refused = () => new DefeatError("This write belongs to a transaction that was rolled back, so it was not made")
@@ -460,27 +426,18 @@ const ended = () =>
     "This write belongs to a nested transaction whose enclosing transaction ended before it, so it was not made",
   )
 
-/** h, or a transaction it is nested in, rolled back. */
 const rolledBack = <T>(h: Held<T> | undefined): boolean => !!h && (h.state === "rolledBack" || rolledBack(h.parent))
-/** h and every transaction it is nested in are still open. */
 const openChain = <T>(h: Held<T> | undefined): boolean => !h || (h.state === "open" && openChain(h.parent))
 
 const current = <T>(h: Held<T> | undefined): T | undefined => {
   if (!h) return undefined
   if (rolledBack(h)) throw refused()
   if (h.state === "committed") return current(h.parent)
-  // an enclosing transaction is over while this one is not: its connection may already serve someone else
   if (!openChain(h.parent)) throw ended()
   return h.handle
 }
 
-/**
- * current(), once every COMMIT or RELEASE in the chain has settled: a write that arrives while one is
- * in flight neither slips onto the pool before it is known to hold, nor onto a connection that is about
- * to be released. It waits, then goes where the outcome sends it, or is refused if it rolled back.
- */
 const settledCurrent = <T>(h: Held<T> | undefined): T | undefined | Promise<T | undefined> => {
-  // nothing in flight: answered at once, without a tick in which a rollback could slip in
   const committing = (s: Held<T> | undefined): Held<T> | undefined =>
     !s || s.state === "open" || s.state === "rolledBack"
       ? undefined
@@ -492,7 +449,6 @@ const settledCurrent = <T>(h: Held<T> | undefined): T | undefined | Promise<T | 
   return (waiting.settled ?? Promise.resolve()).catch(() => {}).then(() => settledCurrent(h))
 }
 
-/** Ends a transaction or savepoint with its COMMIT or RELEASE, marked as in flight while it runs. */
 const commitWith = async <T>(held: Held<T>, commit: () => Promise<unknown>): Promise<void> => {
   held.state = "committing"
   const done = commit()
@@ -500,17 +456,14 @@ const commitWith = async <T>(held: Held<T>, commit: () => Promise<unknown>): Pro
   try {
     await done
   } catch (e) {
-    // before anything waiting for it hears of the outcome
     held.state = "rolledBack"
     throw e
   }
   held.state = "committed"
 }
 
-/** How long work waiting for its turn on a connection that does nothing waits before it gives up. */
 const DEADLOCK_TIMEOUT = 10_000
 
-/** Resolves once prev does, or fails once the connection did nothing for timeout ms while it waited. */
 const waitFor = (prev: Promise<unknown>, link: Link | undefined, timeout: number): Promise<void> =>
   new Promise((resolve, reject) => {
     let timer: ReturnType<typeof setTimeout> | undefined
@@ -534,7 +487,6 @@ const waitFor = (prev: Promise<unknown>, link: Link | undefined, timeout: number
     })
   })
 
-/** Runs f once every earlier entry of h's queue is done, at once when there is none. */
 const turn = <T, R>(h: Held<T>, f: () => Promise<R>, timeout: number): Promise<R> => {
   let done!: () => void
   const mine = new Promise<void>((r) => {
@@ -570,16 +522,10 @@ export class SqlBackend implements Backend {
   private upsertKv = ""
   private readonly text: string
   private savepoints = 0
-  /**
-   * How long (ms) work that waits for its turn on a transaction's connection waits while the nested transaction
-   * using it does nothing, before it fails instead of waiting forever (default 10 s): two parts of one
-   * transaction that wait for each other would otherwise never finish.
-   */
   deadlockTimeout?: number
 
   private readonly dialect: Dialect
   private readonly mysql: boolean
-  /** a MySQL URL that turned out to be MariaDB, known once connected */
   private mariadb = false
 
   constructor(url: string, dialect: Dialect) {
@@ -587,8 +533,7 @@ export class SqlBackend implements Backend {
     this.mysql = dialect === "mysql"
     this.text =
       dialect === "sqlite"
-        ? // a REAL column prints 5 as 5.0: whole numbers print as integers, like PostgreSQL and MySQL
-          "COALESCE(value, CASE WHEN num = CAST(num AS INTEGER) THEN CAST(CAST(num AS INTEGER) AS TEXT) ELSE CAST(num AS TEXT) END)"
+        ? "COALESCE(value, CASE WHEN num = CAST(num AS INTEGER) THEN CAST(CAST(num AS INTEGER) AS TEXT) ELSE CAST(num AS TEXT) END)"
         : `COALESCE(value, CAST(num AS ${this.mysql ? "CHAR" : "TEXT"}))`
     this.ready = connect(url.replace(/^mariadb:/, "mysql:"), dialect).then(async (pool) => {
       if (this.mysql) this.mariadb = /mariadb/i.test(String((await pool.query("SELECT VERSION() AS v")).rows[0]?.v))
@@ -617,11 +562,6 @@ export class SqlBackend implements Backend {
     return this.route(this.tx.getStore(), (conn) => (conn ?? pool).query(text, params))
   }
 
-  /**
-   * Runs a query of code in h where it belongs: on the innermost transaction of its chain still open, in its
-   * turn there (after a nested transaction running on it), or on the pool once they are all over. holding:
-   * it is h's turn already.
-   */
   private route<R>(h: Held<Conn> | undefined, f: (conn?: Conn) => Promise<R>, holding = false): Promise<R> {
     if (!h) return f()
     if (rolledBack(h)) return Promise.reject(refused())
@@ -633,7 +573,6 @@ export class SqlBackend implements Backend {
     return turn(h, () => this.route(h, f, true), this.timeout)
   }
 
-  /** The innermost transaction of h's chain still open, which a nested transaction of code in h goes in. */
   private async target(h: Held<Conn> | undefined): Promise<Held<Conn> | undefined> {
     if (!h) return undefined
     if (rolledBack(h)) throw refused()
@@ -766,8 +705,6 @@ export class SqlBackend implements Backend {
   }
 
   async transaction<T>(fn: () => MaybePromise<T>, outcome: TxOutcome = {}): Promise<T> {
-    // nested in an open transaction: it takes its place in the queue there at once, so the outer one's
-    // COMMIT waits for it even when its code started it without waiting for it
     const outer = this.tx.getStore()
     if (outer && outer.state === "open" && openChain(outer.parent)) return this.savepoint(outer, fn, outcome)
     const pool = await this.ready
@@ -792,11 +729,9 @@ export class SqlBackend implements Backend {
     try {
       await conn.query("START TRANSACTION")
       const result = await this.tx.run(held, fn)
-      // nested transactions its code started and did not await finish first, and nothing slips in after COMMIT
       await turn(held, () => commitWith(held, () => conn.query("COMMIT")), this.timeout)
       return result
     } catch (e) {
-      // before the round-trip: code it started that is still running must see it at once
       held.state = "rolledBack"
       outcome.rolledBack = true
       await conn.query("ROLLBACK").catch(() => {})
@@ -806,11 +741,8 @@ export class SqlBackend implements Backend {
     }
   }
 
-  /** A nested transaction: a savepoint on the connection of the one it is nested in, in its turn there. */
   private savepoint<T>(parent: Held<Conn>, fn: () => MaybePromise<T>, outcome: TxOutcome): Promise<T> {
     const run = async (): Promise<T> => {
-      // after waiting its turn the transaction it nests in may be over: start again from the code's own place,
-      // so it queues on whichever transaction now holds the connection (or opens one of its own)
       if (!openChain(parent)) return this.transaction(fn, outcome)
       const conn = parent.handle
       const name = `s${++this.savepoints}`
@@ -830,8 +762,6 @@ export class SqlBackend implements Backend {
       } catch (e) {
         held.state = "rolledBack"
         outcome.rolledBack = true
-        // once the transaction it nests in is over its savepoint went with it, and the connection may serve
-        // someone else: nothing more is sent
         if (openChain(parent)) await conn.query(`ROLLBACK TO SAVEPOINT ${name}`)
         throw e
       }
@@ -1043,8 +973,6 @@ export class MongoBackend implements Backend {
 
   async transaction<T>(fn: () => MaybePromise<T>, outcome: TxOutcome = {}): Promise<T> {
     const { client } = await this.ready
-    // MongoDB has no savepoints: a nested transaction is part of the outer one, and a standalone server has
-    // no transactions at all. Either way what fn wrote before it failed stays.
     if (!this.transactions || (await settledCurrent(this.tx.getStore()))) {
       try {
         return await fn()
@@ -1076,7 +1004,6 @@ export class MongoBackend implements Backend {
   }
 }
 
-/** Rows that match a filter, the way the SQL and MongoDB backends match them, for stores without queries. */
 const matches = (f: Filter, r: Row): boolean => {
   if (f.type && r.type !== f.type) return false
   if (f.name && !(f.name.includes("%") ? like(f.name).test(r.name) : r.name === f.name)) return false
@@ -1091,7 +1018,6 @@ const matches = (f: Filter, r: Row): boolean => {
 
 const alive = (expires: number, now: number) => expires === 0 || expires > now
 
-/** Runs fn without a transaction: stores without rollback keep what it wrote before it failed. */
 const noRollback = async <T>(fn: () => MaybePromise<T>, outcome: TxOutcome): Promise<T> => {
   try {
     return await fn()
@@ -1110,32 +1036,27 @@ const redisConnect = async (url: string): Promise<{ send: RedisSend; close(): Pr
   }
   const { createClient } = await load("redis", () => import("redis"))
   const client = createClient({ url })
-  // failed commands reject on their own; without a listener a dropped connection would crash the process
   client.on("error", () => {})
   await client.connect()
   return { send: (args) => client.sendCommand(args), close: () => client.close() }
 }
 
-/** key parts without the characters Redis treats specially in keys and patterns (glob, hash tags) */
 const esc = (s: string) => s.replace(/[%:*?[\]\\{}]/g, (c) => `%${c.charCodeAt(0).toString(16).toUpperCase()}`)
 const unesc = (s: string) => s.replace(/%([0-9A-F]{2})/g, (_, h: string) => String.fromCharCode(Number.parseInt(h, 16)))
 
 const LUA_DEAD = "local function dead(e, now) return e ~= '0' and tonumber(e) <= tonumber(now) end\n"
 
-/** KEYS row, scope, expiring in scope, expiring; ARGV id, value, numeric, kind, expires */
 const LUA_PUT = `redis.call('HSET', KEYS[1], 'v', ARGV[2], 'n', ARGV[3], 'k', ARGV[4], 'e', ARGV[5])
 if ARGV[3] == '1' then redis.call('ZADD', KEYS[2], ARGV[2], ARGV[1]) else redis.call('ZREM', KEYS[2], ARGV[1]) end
 if ARGV[5] == '0' then redis.call('ZREM', KEYS[3], ARGV[1]) redis.call('ZREM', KEYS[4], KEYS[1])
 else redis.call('ZADD', KEYS[3], ARGV[5], ARGV[1]) redis.call('ZADD', KEYS[4], ARGV[5], KEYS[1]) end`
 
-/** same KEYS; ARGV id, now, "live" or "dead": drops the row only if it is that */
 const LUA_DROP = `${LUA_DEAD}local e = redis.call('HGET', KEYS[1], 'e')
 if not e then redis.call('ZREM', KEYS[4], KEYS[1]) return 0 end
 if dead(e, ARGV[2]) ~= (ARGV[3] == 'dead') then return 0 end
 redis.call('DEL', KEYS[1]) redis.call('ZREM', KEYS[2], ARGV[1]) redis.call('ZREM', KEYS[3], ARGV[1]) redis.call('ZREM', KEYS[4], KEYS[1])
 return 1`
 
-/** same KEYS; ARGV id, initial, amount, now. The value as text, or nil when it is not a number. */
 const LUA_INCR = `${LUA_DEAD}local e = redis.call('HGET', KEYS[1], 'e')
 if not e or dead(e, ARGV[4]) then
   redis.call('HSET', KEYS[1], 'v', ARGV[2], 'n', '1', 'k', '0', 'e', '0')
@@ -1147,7 +1068,6 @@ local s = redis.call('ZINCRBY', KEYS[2], ARGV[3], ARGV[1])
 redis.call('HSET', KEYS[1], 'v', s, 'k', '0')
 return s`
 
-/** same KEYS; ARGV id, expires, now */
 const LUA_EXPIRE = `${LUA_DEAD}local e = redis.call('HGET', KEYS[1], 'e')
 if not e or dead(e, ARGV[3]) then return 0 end
 redis.call('HSET', KEYS[1], 'e', ARGV[2])
@@ -1155,7 +1075,6 @@ if ARGV[2] == '0' then redis.call('ZREM', KEYS[3], ARGV[1]) redis.call('ZREM', K
 else redis.call('ZADD', KEYS[3], ARGV[2], ARGV[1]) redis.call('ZADD', KEYS[4], ARGV[2], KEYS[1]) end
 return 1`
 
-/** KEYS scope, expiring in scope; ARGV desc, limit, offset, now. id, score, id, score, ... */
 const LUA_TOP = `local gone = {}
 for _, id in ipairs(redis.call('ZRANGEBYSCORE', KEYS[2], '-inf', ARGV[4])) do gone[id] = true end
 local out, skip, want, from = {}, tonumber(ARGV[3]), tonumber(ARGV[2]), 0
@@ -1172,7 +1091,6 @@ while want > 0 do
 end
 return out`
 
-/** KEYS scope, expiring in scope; ARGV id, value, desc, now. Live rows ahead of (value, id). */
 const LUA_RANK = `local function before(a, b)
   for i = 1, math.min(#a, #b) do
     local x, y = string.byte(a, i), string.byte(b, i)
@@ -1200,18 +1118,15 @@ for _, o in ipairs(redis.call('ZRANGEBYSCORE', KEYS[2], '-inf', ARGV[4])) do
 end
 return n`
 
-/** KEYS scope, expiring in scope; ARGV now */
 const LUA_COUNT = `local n = redis.call('ZCARD', KEYS[1])
 for _, o in ipairs(redis.call('ZRANGEBYSCORE', KEYS[2], '-inf', ARGV[1])) do
   if redis.call('ZSCORE', KEYS[1], o) then n = n - 1 end
 end
 return n`
 
-/** KEYS kv, expiring; ARGV value, numeric, kind, expires */
 const LUA_KV_PUT = `redis.call('HSET', KEYS[1], 'v', ARGV[1], 'n', ARGV[2], 'k', ARGV[3], 'e', ARGV[4])
 if ARGV[4] == '0' then redis.call('ZREM', KEYS[2], KEYS[1]) else redis.call('ZADD', KEYS[2], ARGV[4], KEYS[1]) end`
 
-/** KEYS kv, expiring; ARGV now, or nothing to drop it whatever its expiry */
 const LUA_KV_DROP = `${LUA_DEAD}local e = redis.call('HGET', KEYS[1], 'e')
 if not e then redis.call('ZREM', KEYS[2], KEYS[1]) return 0 end
 if ARGV[1] and not dead(e, ARGV[1]) then return 0 end
@@ -1220,12 +1135,7 @@ return 1`
 
 const RP = "defeatdb:"
 
-/**
- * Redis (or Valkey, Dragonfly, ...). A row is a hash; numeric rows are also in a sorted set per leaderboard,
- * and rows with an expiry in a sorted set by expiry. Every write is one Lua script, so it is atomic.
- */
 export class RedisBackend implements Backend {
-  /** Redis has no rollback: a failed $dbTransaction keeps what it wrote. */
   readonly transactions = false
   private readonly ready: Promise<{ send: RedisSend; close(): Promise<unknown> }>
 
@@ -1246,7 +1156,6 @@ export class RedisBackend implements Backend {
   private script = (lua: string, keys: string[], args: (string | number)[]) =>
     this.send("EVAL", lua, String(keys.length), ...keys, ...args.map(String))
 
-  /** every key matching a pattern; ponytail: SCAN walks the whole keyspace, fine for a database the bot owns */
   private async scan(match: string): Promise<string[]> {
     const keys = new Set<string>()
     let cursor = "0"
@@ -1258,7 +1167,6 @@ export class RedisBackend implements Backend {
     return [...keys]
   }
 
-  /** [value, kind, expires] of a hash, if there is one */
   private async read(key: string): Promise<[unknown, number, number] | undefined> {
     const [v, n, k, e] = (await this.send("HMGET", key, "v", "n", "k", "e")) as (string | null)[]
     if (e == null) return undefined
@@ -1414,14 +1322,9 @@ type DenoKv = {
   close(): void
 }
 
-/**
- * V8's serialization of a string, the only kind of value DefeatDB keeps in Deno KV. Bun has no V8 to serialize
- * with, and Node's refuses what a newer Deno wrote (format 16): read on its own, the string is the same.
- */
 const v8String = {
   encodeV8: (s: unknown): Uint8Array => {
     const text = String(s)
-    // one byte a character when every one fits (Latin-1), two otherwise (UTF-16), as V8 does
     const wide = /[\u0100-\uffff]/.test(text)
     const varint: number[] = []
     for (let n = text.length * (wide ? 2 : 1); ; n >>>= 7) {
@@ -1445,7 +1348,7 @@ const v8String = {
   },
   decodeV8: (b: Uint8Array): unknown => {
     let i = 2
-    while (b[i] === 0) i++ // padding
+    while (b[i] === 0) i++
     const tag = b[i++]
     let n = 0
     for (let shift = 0; ; shift += 7) {
@@ -1457,7 +1360,7 @@ const v8String = {
     if (tag === 0x22) {
       let s = ""
       for (const c of body) s += String.fromCharCode(c)
-      return s // Latin-1
+      return s
     }
     if (tag === 0x53) return new TextDecoder().decode(body)
     if (tag === 0x63) return new TextDecoder("utf-16le").decode(body)
@@ -1478,16 +1381,9 @@ const openDenoKv = async (url: string): Promise<DenoKv> => {
 
 type KvStored = { v: unknown; k: number; e: number }
 const R = "defeatdb"
-/** Deno KV keeps -0 and 0 apart in keys */
 const part = (n: number) => n + 0
 
-/**
- * Deno KV (Deno, Deno Deploy, or a local file through @deno/kv). Numeric rows are also indexed by value per
- * leaderboard, and rows with an expiry by expiry. Writes check the versionstamp they read and retry, so they
- * are atomic.
- */
 export class DenoKvBackend implements Backend {
-  /** Deno KV has no rollback: a failed $dbTransaction keeps what it wrote. */
   readonly transactions = false
   private readonly ready: Promise<DenoKv>
 
@@ -1500,7 +1396,6 @@ export class DenoKvBackend implements Backend {
     return typeof e.value === "string" ? (JSON.parse(e.value) as KvStored) : undefined
   }
 
-  /** index keys (and values) a stored row or kv entry has */
   private static indexes(main: KvKey, s: KvStored | undefined): [KvKey, string][] {
     if (!s) return []
     const out: [KvKey, string][] = []
@@ -1512,10 +1407,6 @@ export class DenoKvBackend implements Backend {
     return out
   }
 
-  /**
-   * Reads the entry at main, lets f decide (undefined: leave it, null: delete, else the new value), and writes
-   * it with its indexes if nothing changed it in between; otherwise tries again.
-   */
   private async update<T>(main: KvKey, f: (old: KvStored | undefined) => [KvStored | null | undefined, T]): Promise<T> {
     const kv = await this.ready
     for (;;) {
@@ -1531,7 +1422,6 @@ export class DenoKvBackend implements Backend {
       if (next) op.set(main, JSON.stringify(next))
       else op.delete(main)
       const done = await op.commit().catch((e: unknown) => {
-        // a local file written by several processes or handles at once: wait for the lock, like busy_timeout
         if (/database is locked/i.test(String(e)))
           return new Promise<{ ok: false }>((r) => setTimeout(r, 5 + Math.random() * 20, { ok: false }))
         throw e
@@ -1577,7 +1467,6 @@ export class DenoKvBackend implements Backend {
     )
   }
 
-  /** live rows of a leaderboard, best first */
   private async *ranked(scope: Scope, desc: boolean, now: number) {
     for await (const e of this.entries([R, "z", ...scope], { reverse: desc })) {
       if (alive(Number(e.value), now)) yield { id: e.key[6] as string, value: e.key[5] as number }
@@ -1598,7 +1487,6 @@ export class DenoKvBackend implements Backend {
     const kv = await this.ready
     const prefix = [R, "z", ...scope]
     const at = [...prefix, part(value), id]
-    // the rows ahead, in Deno KV's own key order: before (value, id) ascending, after it descending
     const ahead = kv.list(desc ? { prefix, start: at } : { prefix, end: at })
     let n = 0
     for await (const e of ahead) {
@@ -1607,7 +1495,6 @@ export class DenoKvBackend implements Backend {
     return n
   }
 
-  /** ponytail: walks the whole leaderboard; keep a counter if boards grow past a few hundred thousand rows */
   async count(scope: Scope, now: number): Promise<number> {
     let n = 0
     for await (const _ of this.ranked(scope, false, now)) n++
@@ -1681,7 +1568,6 @@ export class DenoKvBackend implements Backend {
       if (expires > now) return
       const main = [R, ...e.key.slice(3)]
       const dropped = await this.update(main, (old) => (old?.e === expires ? [null, true] : [undefined, false]))
-      // an index entry left behind by a row that changed since
       if (!dropped) await kv.delete(e.key)
     }
   }
