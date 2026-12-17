@@ -469,7 +469,7 @@ for (const [label, target] of BACKENDS) {
         expect(JSON.parse((await exec("$searchDB[;;;%ang%]")) as string)[0].id).toBe("2")
         expect(JSON.parse((await exec("$getDB")) as string).length).toBe(3)
         expect(Number(await exec("$dbPing"))).toBeGreaterThanOrEqual(0)
-        await exec("$wipeDB")
+        expect(await exec("$wipeDB")).toBe("")
         expect(await exec("$getDB")).toBe("[]")
       })
 

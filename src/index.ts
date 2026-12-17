@@ -688,7 +688,7 @@ export class DefeatDB {
 
   wipe(): MaybePromise<void> {
     this.writable()
-    if (!currentTenant()) return this.backend.wipe()
+    if (!currentTenant()) return then(this.backend.wipe(), () => undefined)
     return then(this.deleteWhere(), () => then(this.kvList(""), (rows) => seq(rows, ([key]) => this.kvDelete(key))))
   }
 

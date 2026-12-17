@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.4.2
+
+- `$wipeDB`, `$deleteDB` and `$clearDB` print nothing. On the SQLite and libSQL backends they printed the driver's result, such as `{"changes":0,"lastInsertRowid":0}`.
+
 ## 1.4.1
 
 - Under `sandbox`, `$searchDB` and `$deleteRecords` see in a server's partition only its `member`, `channel` and `role` variables, the ones its scripts can reach: they returned (and deleted) every variable the bot's own JavaScript stored with the server's ID, which `$getDB` was refused for in 1.4.0. Such changes no longer run that server's event handlers, and no longer count against its quota.
