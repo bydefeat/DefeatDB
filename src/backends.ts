@@ -47,6 +47,7 @@ export interface Backend {
   count(scope: Scope, now: number): MaybePromise<number>
   find(filter: Filter, now: number): MaybePromise<Row[]>
   deleteWhere(filter: Filter, now: number): MaybePromise<number>
+  removeRows?(rows: Row[], now: number): Promise<Row[]>
   wipe(): MaybePromise<void>
   kvGet(key: string, now: number): MaybePromise<KvRow | undefined>
   kvPut(row: KvRow): MaybePromise<void>
@@ -1267,6 +1268,19 @@ if ARGV[1] and not dead(e, ARGV[1]) then return 0 end
 redis.call('DEL', KEYS[1]) redis.call('ZREM', KEYS[2], KEYS[1])
 return 1`
 
+const LUA_REMOVE = `${LUA_DEAD}local out = {}
+for i = 0, (#KEYS - 1) / 3 - 1 do
+  local v, z, ze = KEYS[2 + 3 * i], KEYS[3 + 3 * i], KEYS[4 + 3 * i]
+  local id, val, k, e = ARGV[2 + 4 * i], ARGV[3 + 4 * i], ARGV[4 + 4 * i], ARGV[5 + 4 * i]
+  local h = redis.call('HMGET', v, 'v', 'n', 'k', 'e')
+  if h[4] and not dead(h[4], ARGV[1]) and h[3] == k and tonumber(h[4]) == tonumber(e)
+    and ((h[2] == '1' and tonumber(h[1]) == tonumber(val)) or (h[2] ~= '1' and h[1] == val)) then
+    redis.call('DEL', v) redis.call('ZREM', z, id) redis.call('ZREM', ze, id) redis.call('ZREM', KEYS[1], v)
+    out[#out + 1] = i
+  end
+end
+return out`
+
 const LUA_WIPE = `local cursor = '0'
 repeat
   local r = redis.call('SCAN', cursor, 'MATCH', ARGV[1], 'COUNT', 1000)
@@ -1390,9 +1404,19 @@ export class RedisBackend implements Backend {
   }
 
   async deleteWhere(filter: Filter, now: number): Promise<number> {
-    const rows = await this.find(filter, now)
-    const gone = await Promise.all(rows.map((r) => this.remove([r.type, r.name, r.guild, r.id], now)))
-    return gone.filter(Boolean).length
+    return (await this.removeRows(await this.find(filter, now), now)).length
+  }
+
+  async removeRows(rows: Row[], now: number): Promise<Row[]> {
+    if (!rows.length) return []
+    const keys = [`${RP}x`]
+    const args: (string | number)[] = [now]
+    for (const r of rows) {
+      keys.push(...this.keys([r.type, r.name, r.guild, r.id]).slice(0, 3))
+      args.push(r.id, String(r.value), r.kind, r.expires)
+    }
+    const gone = (await this.script(LUA_REMOVE, keys, args)) as number[]
+    return gone.map((i) => rows[Number(i)] as Row)
   }
 
   async wipe(): Promise<void> {
@@ -1526,6 +1550,12 @@ const openDenoKv = async (url: string): Promise<DenoKv> => {
 type KvStored = { v: unknown; k: number; e: number }
 const R = "defeatdb"
 const part = (n: number) => n + 0
+const KV_CHECKS = 100
+const KV_MUTATIONS = 1000
+const KV_KEY_BYTES = 64 * 1024
+const utf8 = new TextEncoder()
+const keyBytes = (key: KvKey) =>
+  key.reduce<number>((n, p) => n + (typeof p === "number" ? 10 : utf8.encode(p).length + 2), 0)
 
 export class DenoKvBackend implements Backend {
   readonly transactions = false
@@ -1667,22 +1697,61 @@ export class DenoKvBackend implements Backend {
   }
 
   async deleteWhere(filter: Filter, now: number): Promise<number> {
-    let n = 0
-    for (const r of await this.find(filter, now)) if (await this.remove([r.type, r.name, r.guild, r.id], now)) n++
-    return n
+    return (await this.removeRows(await this.find(filter, now), now)).length
+  }
+
+  async removeRows(rows: Row[], now: number): Promise<Row[]> {
+    const kv = await this.ready
+    const same = (s: KvStored | undefined, r: Row) =>
+      !!s && alive(s.e, now) && s.v === r.value && s.k === r.kind && s.e === r.expires
+    const gone: Row[] = []
+    let batch: [Row, KvKey][] = []
+    let op = kv.atomic()
+    let size = 0
+    const flush = async () => {
+      const done = batch.length ? await op.commit().catch(() => ({ ok: false })) : { ok: true }
+      for (const [r, main] of batch)
+        if (done.ok || (await this.update(main, (old) => (same(old, r) ? [null, true] : [undefined, false]))))
+          gone.push(r)
+      batch = []
+      op = kv.atomic()
+      size = 0
+    }
+    for (const r of rows) {
+      const main: KvKey = [R, "v", r.type, r.name, r.guild, r.id]
+      const entry = await kv.get(main)
+      const s = DenoKvBackend.parse(entry)
+      if (!same(s, r)) continue
+      const keys = [main, ...DenoKvBackend.indexes(main, s).map(([k]) => k)]
+      const bytes = keys.reduce((n, k) => n + keyBytes(k), 0)
+      if (batch.length >= KV_CHECKS || size + bytes > KV_KEY_BYTES) await flush()
+      op.check(entry)
+      for (const k of keys) op.delete(k)
+      batch.push([r, main])
+      size += bytes
+    }
+    await flush()
+    return gone
   }
 
   async wipe(): Promise<void> {
     const kv = await this.ready
-    let keys: KvKey[] = []
-    const flush = async () => {
-      const op = kv.atomic()
-      for (const k of keys) op.delete(k)
-      await op.commit()
-      keys = []
+    let op = kv.atomic()
+    let n = 0
+    let size = 0
+    for await (const e of this.entries([R])) {
+      const bytes = keyBytes(e.key)
+      if (n >= KV_MUTATIONS || size + bytes > KV_KEY_BYTES) {
+        await op.commit()
+        op = kv.atomic()
+        n = 0
+        size = 0
+      }
+      op.delete(e.key)
+      n++
+      size += bytes
     }
-    for await (const e of this.entries([R])) if (keys.push(e.key) >= 100) await flush()
-    await flush()
+    if (n) await op.commit()
   }
 
   async kvGet(key: string, now: number): Promise<KvRow | undefined> {

@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.4.0
+
+- `$getDB` (and `$getDataBase`, `$getRecords`) is an admin function: refused under `sandbox`, where it returned what the bot's own JavaScript wrote in the guild.
+- While events are listened to, writes to one variable from one process are made one after another: two `$setVar` or `$incrementVar` creating it at once fire one `variableCreate` and one `variableUpdate` (both fired `variableCreate`).
+- Redis: `$deleteRecords` deletes what it found in one script, so all at once, and leaves a record changed since the search (it deleted record by record, and could delete a record with its new value).
+- Deno KV: `$deleteRecords` deletes in atomic commits of up to 100 records, and leaves a record changed since the search. `$wipeDB` deletes up to 1,000 keys per commit (was 100), so a database that small is wiped at once.
+
 ## 1.3.0
 
 - **Breaking:** DefeatDB's own cooldown functions are gone, so core's are used: `$userCooldown`, `$guildCooldown`, `$channelCooldown`, `$memberCooldown`, their `$get...CooldownTime` and `$delete...Cooldown`, and `$globalCooldown`, `$getGlobalCooldownTime`, `$deleteGlobalCooldown`. Core keeps their state in the store DefeatDB provides, so they still survive restarts. Scripts written for DefeatDB's `[name;duration;code?;id?]` signature must move to core's, which takes the IDs first and keys each cooldown by command; cooldowns running when you upgrade start over. For example `$userCooldown[daily;1d;Wait $get[cooldown]ms]` becomes `$userCooldown[$authorID;1d;Wait $get[cooldown]ms]`, `$memberCooldown[rob;2h]` becomes `$memberCooldown[$guildID;$authorID;2h]`, and `$globalCooldown[event;1h]` becomes `$cooldown[event;1h]`.

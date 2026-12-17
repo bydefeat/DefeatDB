@@ -30,6 +30,7 @@ import {
 import {
   type Backend,
   type Driver,
+  type Key,
   type KvRow,
   openSqlite,
   openUrl,
@@ -198,6 +199,7 @@ export class DefeatDB {
   private readonly sweeper: ReturnType<typeof setInterval>
   limits?: StoreLimits
   private readonly usage = new Map<string, Usage>()
+  private readonly locks = new WeakMap<object, Map<string, Promise<void>>>()
   private readonly detached = AsyncResource.bind(<T>(fn: () => T): T => fn())
 
   constructor(options: DefeatDBOptions = {}) {
@@ -451,6 +453,26 @@ export class DefeatDB {
     return this.watched || this.quota() ? this.row(type, name, id, guild) : undefined
   }
 
+  private ordered<T>(key: Key, write: () => MaybePromise<T>): MaybePromise<T> {
+    if (!this.watched && !this.quota()) return write()
+    const scope = this.queue.getStore() ?? this
+    const held = this.locks.get(scope) ?? new Map<string, Promise<void>>()
+    this.locks.set(scope, held)
+    const name = JSON.stringify(key)
+    const before = held.get(name)
+    const result = before ? before.then(write) : write()
+    if (!(result instanceof Promise)) return result
+    const done = result.then(
+      () => {},
+      () => {},
+    )
+    held.set(name, done)
+    void done.then(() => {
+      if (held.get(name) === done) held.delete(name)
+    })
+    return result
+  }
+
   private changed(type: VarType, name: string, id: string, guild: string, value: Value, old?: Row): void {
     if (!this.watched) return
     const data: Change = { type, name, id, guildId: guild, value }
@@ -476,32 +498,38 @@ export class DefeatDB {
     const spec = this.variables.get(name)
     const v = spec ? coerce(spec.type, name, value) : value
     const [stored, kind] = encode(v)
-    return then(this.old(type, name, id, guild), (old) => {
-      this.writable()
-      const size = () => rowSize(type, name, id, v) - (old ? rowSize(type, name, id, decode(old.value, old.kind)) : 0)
-      return then(
-        this.within(old ? 0 : 1, size, () =>
-          this.backend.put({ type, name, guild, id, value: stored, kind, expires: expiry(ttl) }),
-        ),
-        () => this.changed(type, name, id, guild, v, old),
-      )
-    })
+    return this.ordered([type, name, guild, id], () =>
+      then(this.old(type, name, id, guild), (old) => {
+        this.writable()
+        const size = () => rowSize(type, name, id, v) - (old ? rowSize(type, name, id, decode(old.value, old.kind)) : 0)
+        return then(
+          this.within(old ? 0 : 1, size, () =>
+            this.backend.put({ type, name, guild, id, value: stored, kind, expires: expiry(ttl) }),
+          ),
+          () => this.changed(type, name, id, guild, v, old),
+        )
+      }),
+    )
   }
 
   delete(type: VarType, name: string, id = "", guild = ""): MaybePromise<boolean> {
     this.writable()
     guild = this.part(guild)
-    return then(this.old(type, name, id, guild), (old) => {
-      this.writable()
-      return then(this.backend.remove([type, name, guild, id], Date.now()), (gone) => {
-        if (old && gone) {
-          const value = decode(old.value, old.kind)
-          if (this.quota()) this.used(-1, -rowSize(type, name, id, value))
-          this.emit("variableDelete", { type, name, id, guildId: guild, value })
-        }
-        return gone
-      })
-    })
+    return this.ordered([type, name, guild, id], () =>
+      then(this.old(type, name, id, guild), (old) => {
+        this.writable()
+        return then(this.backend.remove([type, name, guild, id], Date.now()), (gone) => {
+          if (old && gone) this.removed(old)
+          return gone
+        })
+      }),
+    )
+  }
+
+  private removed(r: Row): void {
+    const value = decode(r.value, r.kind)
+    if (this.quota()) this.used(-1, -rowSize(r.type, r.name, r.id, value))
+    this.emit("variableDelete", { type: r.type, name: r.name, id: r.id, guildId: r.guild, value })
   }
 
   increment(type: VarType, name: string, id = "", amount = 1, guild = ""): MaybePromise<number> {
@@ -513,23 +541,25 @@ export class DefeatDB {
       throw new DefeatError(`Variable "${name}" is ${spec.type}, it cannot be incremented`)
     const base = this.defaultOf(name)
     const initial = (typeof base === "number" ? base : 0) + amount
-    return then(this.old(type, name, id, guild), (old) => {
-      this.writable()
-      const size = (v: Value) => rowSize(type, name, id, v)
-      return then(
-        this.within(
-          old ? 0 : 1,
-          () => (old ? 0 : size(initial)),
-          () => this.backend.increment([type, name, guild, id], initial, amount, Date.now()),
-        ),
-        (n) => {
-          if (n === undefined) throw new DefeatError(`Variable "${name}" does not hold a number`)
-          if (this.quota()) this.used(0, size(n) - (old ? size(decode(old.value, old.kind)) : size(initial)))
-          this.changed(type, name, id, guild, n, old)
-          return n
-        },
-      )
-    })
+    return this.ordered([type, name, guild, id], () =>
+      then(this.old(type, name, id, guild), (old) => {
+        this.writable()
+        const size = (v: Value) => rowSize(type, name, id, v)
+        return then(
+          this.within(
+            old ? 0 : 1,
+            () => (old ? 0 : size(initial)),
+            () => this.backend.increment([type, name, guild, id], initial, amount, Date.now()),
+          ),
+          (n) => {
+            if (n === undefined) throw new DefeatError(`Variable "${name}" does not hold a number`)
+            if (this.quota()) this.used(0, size(n) - (old ? size(decode(old.value, old.kind)) : size(initial)))
+            this.changed(type, name, id, guild, n, old)
+            return n
+          },
+        )
+      }),
+    )
   }
 
   expire(type: VarType, name: string, id = "", ttl = 0, guild = ""): MaybePromise<boolean> {
@@ -587,8 +617,15 @@ export class DefeatDB {
   })
 
   find(filter: Filter = {}): MaybePromise<DBRecord[]> {
+    const own = currentTenant() ? this.part("") : undefined
+    return then(this.rows(filter), (rows) =>
+      rows.map((r) => ({ ...this.toRecord(r), guildId: r.guild === own ? "" : r.guild })),
+    )
+  }
+
+  private rows(filter: Filter): MaybePromise<Row[]> {
     const tenant = currentTenant()
-    if (!tenant) return then(this.backend.find(filter, Date.now()), (rows) => rows.map(this.toRecord))
+    if (!tenant) return this.backend.find(filter, Date.now())
     const own = this.part("")
     const { guildId, ...rest } = filter
     const partitions = guildId
@@ -596,19 +633,25 @@ export class DefeatDB {
       : [own, ...(tenant.guild ? [tenant.guild] : [])]
     if (guildId && guildId !== tenant.guild) return []
     const now = Date.now()
-    return then(
-      partitions.length === 1
-        ? this.backend.find({ ...rest, guildId: partitions[0] }, now)
-        : then(this.backend.find({ ...rest, guildId: own }, now), (a) =>
-            then(this.backend.find({ ...rest, guildId: partitions[1] }, now), (b) => [...a, ...b]),
-          ),
-      (rows) => rows.map((r) => ({ ...this.toRecord(r), guildId: r.guild === own ? "" : r.guild })),
-    )
+    return partitions.length === 1
+      ? this.backend.find({ ...rest, guildId: partitions[0] }, now)
+      : then(this.backend.find({ ...rest, guildId: own }, now), (a) =>
+          then(this.backend.find({ ...rest, guildId: partitions[1] }, now), (b) => [...a, ...b]),
+        )
   }
 
   deleteWhere(filter: Filter = {}): MaybePromise<number> {
     this.writable()
     if (!this.watched && !currentTenant()) return this.backend.deleteWhere(filter, Date.now())
+    const removeRows = this.backend.removeRows?.bind(this.backend)
+    if (removeRows)
+      return then(this.rows(filter), (rows) => {
+        this.writable()
+        return then(removeRows(rows, Date.now()), (gone) => {
+          for (const r of gone) this.removed(r)
+          return gone.length
+        })
+      })
     return this.transaction(() =>
       then(this.find(filter), (records) => {
         let n = 0
@@ -1082,7 +1125,7 @@ export function functions(db: DefeatDB): FunctionDef[] {
       "$dbLatency",
     ),
     ...alias(
-      defineFunction({ name: "$getDB", run: () => db.find() as unknown as Value }),
+      defineFunction({ name: "$getDB", tier: "admin", run: () => db.find() as unknown as Value }),
       "$getDataBase",
       "$getRecords",
     ),

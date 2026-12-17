@@ -236,6 +236,29 @@ for (const [label, target] of BACKENDS) {
         },
       )
 
+      test("deleting found records leaves one changed since the search", async () => {
+        const db = await fresh()
+        const remove = db.backend.removeRows?.bind(db.backend)
+        if (!remove) return
+        await db.set("custom", "s", "a", 1)
+        await db.set("custom", "s", "b", "x")
+        const rows = await db.backend.find({ name: "s" }, Date.now())
+        await db.set("custom", "s", "b", "y")
+        expect((await remove(rows, Date.now())).map((r) => r.id)).toEqual(["a"])
+        expect(await db.get("custom", "s", "b")).toBe("y")
+      })
+
+      test.skipIf(label !== "denokv")("deletes and wipes that need several atomic commits", async () => {
+        const db = await fresh()
+        const entries = Array.from({ length: 700 }, (_, i): [string, Value] => [`u${i}`, i])
+        await db.bulkSet("user", "coins", entries)
+        await db.bulkSet("user", "gems", entries.slice(0, 250))
+        expect(await db.deleteWhere({ name: "gems" })).toBe(250)
+        expect(await db.count("user", "coins")).toBe(700)
+        await db.wipe()
+        expect(await db.find()).toEqual([])
+      })
+
       test("bulk set and bulk delete", async () => {
         const { exec, db } = await setup()
         expect(await exec('$bulkSetVar[user;coins;{"a":1,"b":2,"c":3}]')).toBe("3")
@@ -398,6 +421,18 @@ for (const [label, target] of BACKENDS) {
           ["update", 2, 5, "g1"],
           ["delete", "lvl", 5],
         ])
+      })
+
+      test("concurrent writes creating one variable fire one variableCreate", async () => {
+        const db = await fresh()
+        const events: string[] = []
+        db.listeners.add((event) => void events.push(event))
+        await Promise.all(Array.from({ length: 10 }, (_, i) => db.set("custom", "race", "a", i)))
+        await Promise.all([db.increment("custom", "hits", "a"), db.increment("custom", "hits", "a")])
+        await Promise.all([db.delete("custom", "race", "a"), db.delete("custom", "race", "a")])
+        expect(events.filter((e) => e === "variableCreate").length).toBe(2)
+        expect(events.filter((e) => e === "variableUpdate").length).toBe(10)
+        expect(events.filter((e) => e === "variableDelete").length).toBe(1)
       })
 
       test("bulk delete emits one event per record", async () => {
@@ -666,6 +701,12 @@ describe("sandbox tenants", () => {
     await fails(() => exec("$getMemberVar[lvl;u1;g2]", "g1")).toThrow(/sandbox/)
     expect(() => compile("$dbExport", client.registry, client.compileOptions)).toThrow()
     expect(() => compile("$dbImport[{}]", client.registry, client.compileOptions)).toThrow()
+  })
+
+  test("$getDB is refused, so a guild's script cannot read what the bot's own JavaScript wrote", async () => {
+    const { client } = tenantSetup()
+    for (const name of ["$getDB", "$getDataBase", "$getRecords"])
+      expect(() => compile(name, client.registry, client.compileOptions)).toThrow(/sandbox/)
   })
 
   test("$wipeDB is refused, so the bot's own data in the guild stays", async () => {
