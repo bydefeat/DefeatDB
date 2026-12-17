@@ -48,6 +48,7 @@ export interface Backend {
   find(filter: Filter, now: number): MaybePromise<Row[]>
   deleteWhere(filter: Filter, now: number): MaybePromise<number>
   removeRows?(rows: Row[], now: number): Promise<Row[]>
+  check?(row: Row | KvRow): void
   wipe(): MaybePromise<void>
   kvGet(key: string, now: number): MaybePromise<KvRow | undefined>
   kvPut(row: KvRow): MaybePromise<void>
@@ -109,20 +110,23 @@ export const filterNumber = (v: string): number | undefined => {
 }
 
 const where = (f: Filter, now: number, valueText: string, valueNum: string, fold = false): [string, unknown[]] => {
-  const like = (col: string) => (fold ? `LOWER(${col}) LIKE LOWER(?)` : `${col} LIKE ?`)
   const parts = [LIVE]
   const params: unknown[] = [now]
   const add = (cond: string, v: unknown) => {
     parts.push(cond)
     params.push(v)
   }
+  const match = (col: string, v: string) =>
+    v.includes("%")
+      ? add(`${fold ? `LOWER(${col}) LIKE LOWER(?)` : `${col} LIKE ?`} ESCAPE '!'`, v.replaceAll("!", "!!"))
+      : add(`${col} = ?`, v)
   if (f.type) add("type = ?", f.type)
-  if (f.name) add(f.name.includes("%") ? like("name") : "name = ?", f.name)
+  if (f.name) match("name", f.name)
   if (f.id) add("id = ?", f.id)
   if (f.guildId) add("guild = ?", f.guildId)
   if (f.value) {
     const n = f.value.includes("%") ? undefined : filterNumber(f.value)
-    if (n === undefined) add(f.value.includes("%") ? like(valueText) : `${valueText} = ?`, f.value)
+    if (n === undefined) match(valueText, f.value)
     else {
       parts.push(`(${valueNum} = ? OR (${valueNum} IS NULL AND ${valueText} = ?))`)
       params.push(n, f.value)
@@ -390,13 +394,26 @@ type LibsqlResult = { rows: ArrayLike<unknown>[]; columns: string[]; rowsAffecte
 type LibsqlRunner = { execute(stmt: { sql: string; args: unknown[] }): Promise<LibsqlResult> }
 type LibsqlTx = LibsqlRunner & { commit(): Promise<void>; rollback(): Promise<void>; close(): void }
 
+const backoff = () => new Promise<void>((r) => setTimeout(r, 5 + Math.random() * 20))
+
+const unlocked = async <T>(f: () => Promise<T>, until = Date.now() + 5_000): Promise<T> => {
+  for (;;) {
+    try {
+      return await f()
+    } catch (e) {
+      if ((e as { code?: unknown }).code !== "SQLITE_BUSY" || Date.now() > until) throw e
+      await backoff()
+    }
+  }
+}
+
 const libsqlPool = async (url: string): Promise<Pool> => {
   const { createClient } = await load("@libsql/client", () => import("@libsql/client"))
   const client = createClient({ url })
   const wrap =
     (s: LibsqlRunner): Query =>
     async (q, p = []) => {
-      const r = await s.execute({ sql: q, args: p })
+      const r = await unlocked(() => s.execute({ sql: q, args: p }))
       const rows = r.rows.map((row) => Object.fromEntries(r.columns.map((c, i) => [c, row[i]])))
       return { rows, count: r.rows.length || r.rowsAffected }
     }
@@ -407,7 +424,7 @@ const libsqlPool = async (url: string): Promise<Pool> => {
       return {
         query: async (q, p) => {
           if (q === "START TRANSACTION") {
-            tx = (await client.transaction("write")) as unknown as LibsqlTx
+            tx = (await unlocked(() => client.transaction("write"))) as unknown as LibsqlTx
             return { rows: [], count: 0 }
           }
           if (!tx) throw new DefeatError("libSQL: no transaction is open on this connection")
@@ -1105,14 +1122,7 @@ export class MongoBackend implements Backend {
 
   async transaction<T>(fn: () => MaybePromise<T>, outcome: TxOutcome = {}): Promise<T> {
     const { client } = await this.ready
-    if (!this.transactions || (await settledCurrent(this.tx.getStore()))) {
-      try {
-        return await fn()
-      } catch (e) {
-        outcome.rolledBack = false
-        throw e
-      }
-    }
+    if (!this.transactions || (await settledCurrent(this.tx.getStore()))) return noRollback(fn, outcome)
     const session = client.startSession()
     const held: Held<ClientSession> = { handle: session, state: "open" }
     try {
@@ -1600,8 +1610,7 @@ export class DenoKvBackend implements Backend {
       if (next) op.set(main, JSON.stringify(next))
       else op.delete(main)
       const done = await op.commit().catch((e: unknown) => {
-        if (/database is locked/i.test(String(e)))
-          return new Promise<{ ok: false }>((r) => setTimeout(r, 5 + Math.random() * 20, { ok: false }))
+        if (/database is locked/i.test(String(e))) return backoff().then(() => ({ ok: false }))
         throw e
       })
       if (done.ok) return result
@@ -1732,6 +1741,18 @@ export class DenoKvBackend implements Backend {
     }
     await flush()
     return gone
+  }
+
+  check(r: Row | KvRow): void {
+    const main: KvKey = "key" in r ? [R, "k", r.key] : [R, "v", r.type, r.name, r.guild, r.id]
+    const stored: KvStored = { v: r.value, k: r.kind, e: r.expires }
+    const long = [main, ...DenoKvBackend.indexes(main, stored).map(([k]) => k)].find((k) => keyBytes(k) > 2048)
+    if (long) throw new DefeatError(`Deno KV keeps keys of at most 2048 bytes, this one has ${keyBytes(long)}`)
+    const size = v8String.encodeV8(JSON.stringify(stored)).length
+    if (size > 65_536)
+      throw new DefeatError(
+        `Deno KV keeps values of at most 64 KiB, the one of ${JSON.stringify(main)} has ${size} bytes`,
+      )
   }
 
   async wipe(): Promise<void> {

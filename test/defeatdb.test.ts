@@ -542,6 +542,18 @@ for (const [label, target] of BACKENDS) {
         expect(await db.find({ value: "%a%a%a%a%a%b" })).toEqual([])
         expect(performance.now() - start).toBeLessThan(1000)
       })
+
+      test("a backslash or ! in a % pattern is an ordinary character everywhere", async () => {
+        const db = await fresh()
+        await db.set("custom", "a\\b", "1", "C:\\Users\\bob")
+        await db.set("custom", "q", "1", "C:Users!bob")
+        await db.set("custom", "r", "1", "C:Users%bob")
+        const names = async (filter: { name?: string; value?: string }) =>
+          (await db.find(filter)).map((r) => r.name).sort()
+        expect(await names({ value: "C:\\Users\\%" })).toEqual(["a\\b"])
+        expect(await names({ value: "%!%" })).toEqual(["q"])
+        expect(await names({ name: "a\\%" })).toEqual(["a\\b"])
+      })
     })
   })
 }
@@ -883,7 +895,7 @@ describe("sandbox: events and schedules", () => {
     const ext = defeatDB({ path: ":memory:" })
     opened.push(ext.db)
     const client = new DefeatClient({ token: "t", extensions: [ext], sandbox: true })
-    const message = { ...MSG, guild_id: "g1" }
+    const message = { ...MSG, guild_id: "g1", channel_id: "123" }
     await client.runScript(compile("$schedule[later;1h;hi]", client.registry, client.compileOptions), {
       client,
       container: new Container(),
@@ -1603,5 +1615,179 @@ describe("fourth review", () => {
       setSystemTime()
     }
     expect(await db.get("global", "a")).toBe(1)
+  })
+})
+
+describe("fifth review", () => {
+  const libsql = () => {
+    const db = new DefeatDB({
+      url: `file:${join(mkdtempSync(join(tmpdir(), "defeatdb-busy-")), "test.db").replaceAll("\\", "/")}`,
+    })
+    opened.push(db)
+    return db
+  }
+  const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms))
+
+  test("libSQL: writes and transactions that meet an open transaction wait for it instead of failing busy", async () => {
+    const db = libsql()
+    const slow = (name: string) =>
+      db.transaction(async () => {
+        await db.set("global", name, "", 1)
+        await sleep(20)
+      })
+    await Promise.all([
+      slow("a"),
+      slow("b"),
+      sleep(5).then(() => db.set("global", "c", "", 1)),
+      ...Array.from({ length: 5 }, () => db.increment("global", "n")),
+    ])
+    expect(await Promise.all(["a", "b", "c", "n"].map((n) => db.get("global", n)))).toEqual([1, 1, 1, 5])
+  })
+
+  test("a write refused because its transaction rolled back gives back the quota it reserved", async () => {
+    const sqlite = new DefeatDB({ path: ":memory:" })
+    opened.push(sqlite)
+    const slow = new Proxy(sqlite.backend, {
+      get(target, key, receiver) {
+        const v = Reflect.get(target, key, receiver)
+        if (key !== "find") return v
+        return (...args: unknown[]) => sleep(20).then(() => v.apply(target, args))
+      },
+    }) as SqliteBackend
+    const db = new DefeatDB({ backend: slow })
+    opened.push(db)
+    db.limits = { storeKeys: 1, storeBytes: Number.POSITIVE_INFINITY }
+    let pending: unknown
+    await withTenant({ guild: "g1" }, async () => {
+      await fails(() =>
+        db.transaction(() => {
+          pending = Promise.resolve(db.set("custom", "a", "1", 1)).catch((e: Error) => e.message)
+          throw new Error("no")
+        }),
+      ).toThrow("no")
+      expect(await pending).toMatch(/rolled back/)
+      await db.set("custom", "b", "1", 1)
+    })
+    expect(await db.get("custom", "b", "1", "@tenant:g1")).toBe(1)
+  })
+
+  test("under sandbox, searches reach in the guild's partition only what the guild's functions can", async () => {
+    const ext = defeatDB({ path: ":memory:" })
+    opened.push(ext.db)
+    const seen: string[] = []
+    const client = new DefeatClient({
+      token: "t",
+      extensions: [ext],
+      sandbox: true,
+      commands: [{ type: "variableCreate", code: "$seen[$data[name]]" }],
+      functions: [defineFunction({ name: "$seen", args: [arg.string()], run: (_c, n) => void seen.push(n) })],
+    })
+    await ext.setup?.(client)
+    const exec = (code: string) => {
+      const message = { ...MSG, guild_id: "g1" }
+      return client.runScript(compile(code, client.registry, client.compileOptions), {
+        client,
+        container: new Container(),
+        message,
+        event: message,
+        args: [],
+      })
+    }
+    await ext.db.set("custom", "secret", "x", "hunter2", "g1")
+    await ext.db.set("member", "lvl", "u1", 3, "g1")
+    await exec("$setUserVar[coins;1]")
+    const names = async (code: string) =>
+      (JSON.parse((await exec(code)) as string) as { name: string }[]).map((r) => r.name)
+    expect(await names("$searchDB")).toEqual(["coins", "lvl"])
+    expect(await names("$searchDB[;;;;g1]")).toEqual(["lvl"])
+    expect(await exec("$deleteRecords[%]")).toBe("2")
+    expect(await ext.db.get("custom", "secret", "x", "g1")).toBe("hunter2")
+    await sleep(10)
+    expect(seen).toEqual(["lvl", "coins"])
+    client.destroy()
+  })
+
+  test("Deno KV: a backup with a record too large for it is refused before the wipe", async () => {
+    const db = new DefeatDB({ url: `denokv:${join(mkdtempSync(join(tmpdir(), "defeatdb-kvimport-")), "test.kv")}` })
+    opened.push(db)
+    await db.set("global", "keep", "", 1)
+    const record = (value: string, name = "big") => ({
+      type: "custom",
+      name,
+      id: "1",
+      guildId: "",
+      value,
+      expires: 0,
+    })
+    await fails(() => db.import({ version: 1, vars: [record("x".repeat(70_000))], kv: [] } as never, true)).toThrow(
+      /64 KiB/,
+    )
+    await fails(() => db.import({ version: 1, vars: [record("x", "n".repeat(3_000))], kv: [] } as never, true)).toThrow(
+      /2048 bytes/,
+    )
+    await fails(() =>
+      db.import({ version: 1, vars: [], kv: [{ key: "k", value: "€".repeat(40_000), expires: 0 }] } as never, true),
+    ).toThrow(/64 KiB/)
+    expect(await db.get("global", "keep")).toBe(1)
+    expect(await db.import({ version: 1, vars: [record("x".repeat(60_000))], kv: [] } as never, true)).toBe(1)
+    expect(await db.get("global", "keep")).toBeNull()
+  })
+
+  describe("$dbTransaction under sandbox", () => {
+    const sandboxed = () => {
+      const ext = defeatDB({ path: ":memory:" })
+      opened.push(ext.db)
+      const client = new DefeatClient({
+        token: "t",
+        extensions: [ext],
+        sandbox: true,
+        functions: [defineFunction({ name: "$hang", run: () => new Promise<void>(() => {}) })],
+      })
+      const exec = (code: string, guild = "g1") => {
+        const message = { ...MSG, guild_id: guild, channel_id: `c-${guild}` }
+        return client.runScript(compile(code, client.registry, client.compileOptions), {
+          client,
+          container: new Container(),
+          message,
+          event: message,
+          args: [],
+        })
+      }
+      return { client, exec }
+    }
+
+    test("a server runs one transaction at a time, nested ones included in it", async () => {
+      const { client, exec } = sandboxed()
+      const first = exec("$dbTransaction[$setVar[a;x;1]$wait[50ms]$dbTransaction[$setVar[b;x;1]]]")
+      await sleep(10)
+      await fails(() => exec("$dbTransaction[$setVar[c;x;1]]")).toThrow(/one at a time/)
+      expect(await exec("$dbTransaction[$setVar[d;x;1]]$getVar[d;x]", "g2")).toBe("1")
+      await first
+      expect(await exec("$dbTransaction[$setVar[c;x;1]]$getVar[a;x]|$getVar[b;x]|$getVar[c;x]")).toBe("1|1|1")
+      client.destroy()
+    })
+
+    test("a transaction stops after 5 seconds and rolls back", async () => {
+      const { client, exec } = sandboxed()
+      const start = performance.now()
+      await fails(() => exec("$dbTransaction[$setVar[a;x;1]$hang]")).toThrow(/time limit of 5000 ms/)
+      expect(performance.now() - start).toBeLessThan(6_000)
+      expect(await exec("$dbTransaction[$setVar[b;x;1]]$getVar[a;x;none]|$getVar[b;x]")).toBe("none|1")
+      client.destroy()
+    }, 10_000)
+  })
+
+  test("$data and $oldData read only the change's own fields", async () => {
+    const ext = defeatDB({ path: ":memory:" })
+    opened.push(ext.db)
+    const client = new DefeatClient({ token: "t", extensions: [ext] })
+    const event = { type: "user", name: "a", id: "u1", guildId: "", value: 1 }
+    const out = await run(
+      compile("$data[constructor]|$data[__proto__]|$oldData[toString]|$data[name]", client.registry),
+      {
+        data: { client, container: new Container(), message: MSG, args: [], event, old: event },
+      },
+    )
+    expect(out).toBe("|||a")
   })
 })

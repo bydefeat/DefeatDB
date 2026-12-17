@@ -1,5 +1,15 @@
 # Changelog
 
+## 1.4.1
+
+- Under `sandbox`, `$searchDB` and `$deleteRecords` see in a server's partition only its `member`, `channel` and `role` variables, the ones its scripts can reach: they returned (and deleted) every variable the bot's own JavaScript stored with the server's ID, which `$getDB` was refused for in 1.4.0. Such changes no longer run that server's event handlers, and no longer count against its quota.
+- Under `sandbox`, `$dbTransaction` gets at most 5 s (less if its run has less time left), and a server runs one at a time: a second one started while one runs fails at once, while a nested one is part of the running one. One server's script could hold SQLite's only connection, or a server pool's connections, for every other server for up to 60 s. The time-limit error now names the limit: `$dbTransaction ran past its time limit of 5000 ms, so it was rolled back`.
+- `$dbImport` checks every record against the database's own limits before it deletes or writes anything: on Deno KV a value over 64 KiB or a key over 2048 bytes failed the import after `$dbImport[json;true]` had already wiped the database. Backends can provide this check as the optional `check(row)` method.
+- libSQL: a write, or a transaction, that meets an open transaction waits for it (up to 5 s) instead of failing at once with `SQLITE_BUSY`, so `$dbTransaction` on a `file:` database no longer breaks every write made at the same time.
+- PostgreSQL, MySQL and MariaDB: a backslash in a `%` pattern of `$searchDB` and `$deleteRecords` is an ordinary character, as on the other databases (it escaped the next character there).
+- Under `sandbox`, a write refused because its transaction rolled back while it waited for the quota count gives the quota it reserved back (the server's quota shrank by it until a restart).
+- `$data`, `$newData` and `$oldData` return only the change's own fields: `$data[constructor]` or `$data[__proto__]` returned built-in objects.
+
 ## 1.4.0
 
 - `$getDB` (and `$getDataBase`, `$getRecords`) is an admin function: refused under `sandbox`, where it returned what the bot's own JavaScript wrote in the guild.

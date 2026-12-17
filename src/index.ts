@@ -125,6 +125,7 @@ const coerce = (type: ValueType, name: string, v: Value): Value => {
 }
 
 const TENANT_PART = "@tenant:"
+const GUILD_TYPES: VarType[] = ["member", "channel", "role"]
 
 const keyOf = (tenant: Tenant): string => {
   const dm = (tenant as Tenant & { dm?: string }).dm
@@ -330,7 +331,7 @@ export class DefeatDB {
       then(vars(`${TENANT_PART}${name}`), (own) =>
         then(vars(tenant.guild), (guild) =>
           then(this.backend.kvList(prefix, now), (kv: KvRow[]) => {
-            const rows = [...own, ...guild]
+            const rows = [...own, ...guild.filter((r) => GUILD_TYPES.includes(r.type))]
             u.keys = rows.length + kv.length + since.keys
             u.bytes =
               rows.reduce((n, r) => n + rowSize(r.type, r.name, r.id, decode(r.value, r.kind)), 0) +
@@ -394,10 +395,12 @@ export class DefeatDB {
   }
 
   private within<T>(keys: number, size: () => number, write: () => MaybePromise<T>): MaybePromise<T> {
-    return then(this.reserve(keys, size), (held) => {
-      this.writable()
-      return attempt(
-        write,
+    return then(this.reserve(keys, size), (held) =>
+      attempt(
+        () => {
+          this.writable()
+          return write()
+        },
         (r) => {
           held?.(true)
           return r
@@ -406,8 +409,8 @@ export class DefeatDB {
           held?.(false)
           throw e
         },
-      )
-    })
+      ),
+    )
   }
 
   transaction<T>(fn: () => MaybePromise<T>): MaybePromise<T> {
@@ -633,11 +636,14 @@ export class DefeatDB {
       : [own, ...(tenant.guild ? [tenant.guild] : [])]
     if (guildId && guildId !== tenant.guild) return []
     const now = Date.now()
-    return partitions.length === 1
-      ? this.backend.find({ ...rest, guildId: partitions[0] }, now)
-      : then(this.backend.find({ ...rest, guildId: own }, now), (a) =>
-          then(this.backend.find({ ...rest, guildId: partitions[1] }, now), (b) => [...a, ...b]),
-        )
+    return then(
+      partitions.length === 1
+        ? this.backend.find({ ...rest, guildId: partitions[0] }, now)
+        : then(this.backend.find({ ...rest, guildId: own }, now), (a) =>
+            then(this.backend.find({ ...rest, guildId: partitions[1] }, now), (b) => [...a, ...b]),
+          ),
+      (rows) => rows.filter((r) => r.guild === own || GUILD_TYPES.includes(r.type)),
+    )
   }
 
   deleteWhere(filter: Filter = {}): MaybePromise<number> {
@@ -767,6 +773,7 @@ export class DefeatDB {
       const [value, kind] = encode(restored(r))
       return { key: r.key, value, kind, expires: time(Number(r.expires)) }
     })
+    if (this.backend.check) for (const r of [...vars, ...kv]) this.backend.check(r)
     return this.transaction(() =>
       then(clear ? this.wipe() : undefined, () =>
         then(
@@ -830,7 +837,10 @@ const limited = <T>(r: MaybePromise<T>, ms: number): MaybePromise<T> => {
   let timer: ReturnType<typeof setTimeout> | undefined
   const late = new Promise<never>((_, reject) => {
     timer = setTimeout(
-      () => reject(new DefeatError("$dbTransaction ran past the time limit of its run, so it was rolled back")),
+      () =>
+        reject(
+          new DefeatError(`$dbTransaction ran past its time limit of ${Math.round(ms)} ms, so it was rolled back`),
+        ),
       Math.max(0, ms),
     )
   })
@@ -863,7 +873,11 @@ const labelOf = (ctx: Ctx, type: VarType, id: string): string => {
   return cache.users.get(id)?.username ?? id
 }
 
+const SANDBOX_TRANSACTION_MS = 5_000
+
 export function functions(db: DefeatDB): FunctionDef[] {
+  const running = new Set<string>()
+  const inside = new AsyncLocalStorage<{ open: boolean }>()
   const scoped = (label: string, type: VarType, extra: Arg[]): FunctionDef[] => {
     const at = (ctx: Ctx, fn: string, rest: unknown[]) => target(ctx, type, fn, rest[0] as string, rest[1] as string)
     return [
@@ -1028,9 +1042,9 @@ export function functions(db: DefeatDB): FunctionDef[] {
       name,
       args: [opt()],
       run: (ctx, field) => {
-        const data = discord(ctx)[key] as Change | undefined
+        const data = discord(ctx)[key] as { [k: string]: Value } | undefined
         if (!data) return null
-        return field ? ((data as unknown as { [k: string]: Value })[field] ?? null) : (data as unknown as Value)
+        return field ? (Object.hasOwn(data, field) ? (data[field] ?? null) : null) : data
       },
     })
 
@@ -1156,7 +1170,34 @@ export function functions(db: DefeatDB): FunctionDef[] {
     defineFunction({
       name: "$dbTransaction",
       args: [arg.lazy()],
-      run: (ctx, code) => db.transaction(() => limited(code(), ctx.remaining())),
+      run: (ctx, code) => {
+        const tenant = currentTenant()
+        const ms = tenant ? Math.min(ctx.remaining(), SANDBOX_TRANSACTION_MS) : ctx.remaining()
+        const go = () => db.transaction(() => limited(code(), ms))
+        if (!tenant || inside.getStore()?.open) return go()
+        const key = keyOf(tenant)
+        if (running.has(key))
+          throw new DefeatError(
+            "$dbTransaction: this server already has a transaction running, and under sandbox a server runs one at a time",
+          )
+        running.add(key)
+        const slot = { open: true }
+        const free = () => {
+          slot.open = false
+          running.delete(key)
+        }
+        return attempt(
+          () => inside.run(slot, go),
+          (r) => {
+            free()
+            return r
+          },
+          (e) => {
+            free()
+            throw e
+          },
+        )
+      },
     }),
     defineFunction({ name: "$dbExport", tier: "admin", run: () => db.export() as unknown as Value }),
     defineFunction({
@@ -1193,7 +1234,7 @@ export function defeatDB(options: DefeatDBOptions = {}): Extension & { db: Defea
       if (client.options.sandbox) db.limits = client.quotas.limits
       const forward: Listener = (event, data, old, tenant) => {
         if (client.options.sandbox && !tenant) {
-          if (!data.guildId) return
+          if (!data.guildId || !GUILD_TYPES.includes(data.type)) return
           tenant = { guild: data.guildId }
         }
         client.emit(event, { event: data, old, tenant })
