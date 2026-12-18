@@ -75,6 +75,7 @@ jobs:
         if: needs.plan.outputs.publish == 'true'
         run: |
           npm install -g npm@latest
-          npm publish --access public
+          set -o pipefail
+          npm publish --access public 2>&1 | tee "$RUNNER_TEMP/publish.log" || grep -qi "cannot publish over" "$RUNNER_TEMP/publish.log"
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
